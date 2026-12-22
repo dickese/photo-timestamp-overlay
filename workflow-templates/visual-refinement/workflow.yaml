@@ -1,0 +1,15 @@
+schema_version: "1.0"
+id: visual-refinement
+description: "Iterative UI refinement against an approved design reference."
+phases:
+  - id: baseline
+    steps: [load-design-reference, capture-current-ui]
+  - id: compare
+    steps: [identify-visual-and-interaction-gaps, prioritize-discrepancies]
+  - id: refine
+    steps: [apply-approved-adjustments]
+  - id: verify
+    steps: [recapture-ui, compare-against-acceptance]
+  - id: review
+    steps: [human-or-independent-visual-review-if-required]
+on_scope_change: pause-and-request-human-approval
