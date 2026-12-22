@@ -1,19 +1,21 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/dickese/agentic-development-framework/specifications/schemas/skill.schema.json",
   "title": "Framework Skill Metadata",
   "type": "object",
   "required": ["id", "version", "category", "purpose", "triggers", "exclusions", "prerequisites", "outputs", "conflicts", "context", "sources"],
   "properties": {
     "id": {"type": "string", "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$"},
     "version": {"type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"},
-    "category": {"enum": ["core", "discovery", "planning", "implementation", "frontend", "quality", "collaboration", "adapter"]},
+    "category": {"type": "string", "enum": ["core", "discovery", "planning", "implementation", "frontend", "quality", "collaboration", "adapter"]},
     "purpose": {"type": "string", "minLength": 20},
-    "triggers": {"type": "array", "minItems": 1, "items": {"type": "string"}},
-    "exclusions": {"type": "array", "items": {"type": "string"}},
-    "prerequisites": {"type": "array", "items": {"type": "string"}},
-    "outputs": {"type": "array", "minItems": 1, "items": {"type": "string"}},
-    "conflicts": {"type": "array", "items": {"type": "string"}},
-    "context": {"type": "object", "required": ["priority", "estimated_tokens"], "properties": {"priority": {"enum": ["always", "conditional", "on-demand"]}, "estimated_tokens": {"type": "integer"}}},
-    "sources": {"type": "array"}
-  }
+    "triggers": {"type": "array", "items": {"type": "string"}, "minItems": 1, "uniqueItems": true},
+    "exclusions": {"type": "array", "items": {"type": "string"}, "uniqueItems": true},
+    "prerequisites": {"type": "array", "items": {"type": "string", "pattern": "^(skill:[a-z0-9]+(?:-[a-z0-9]+)*|condition:[a-z0-9]+(?:-[a-z0-9]+)*)$"}, "uniqueItems": true},
+    "outputs": {"type": "array", "items": {"type": "string"}, "minItems": 1, "uniqueItems": true},
+    "conflicts": {"type": "array", "items": {"type": "string"}, "uniqueItems": true},
+    "context": {"type": "object", "required": ["priority", "estimated_tokens"], "properties": {"priority": {"type": "string", "enum": ["always", "conditional", "on-demand"]}, "estimated_tokens": {"type": "integer", "minimum": 100}}, "additionalProperties": false},
+    "sources": {"type": "array", "items": {"type": "object", "required": ["concepts"], "properties": {"repo": {"type": "string"}, "framework": {"type": "string"}, "concepts": {"type": "array", "items": {"type": "string"}, "minItems": 1}}, "additionalProperties": false}, "minItems": 1}
+  },
+  "additionalProperties": false
 }
