@@ -1,6 +1,6 @@
 ---
 name: context-engineering
-description: Compile bounded, reproducible task context and concise handoffs.
+description: Always use for every task. Compile bounded, reproducible task context and concise handoffs while preserving controlling constraints.
 id: context-engineering
 version: 1.0.0
 category: core
