@@ -1,0 +1,40 @@
+schema_version: "1.0"
+task:
+  id: TASK-001
+  title: Replace with an independently acceptable deliverable
+  type: implementation
+  parent_id: null
+  status: draft
+  priority: medium
+  scope:
+    in: []
+    out: []
+  requirements: []
+  acceptance_criteria:
+    - id: AC-001
+      description: "Describe an observable outcome."
+      verification: functional
+  dependencies: []
+  execution:
+    strategy: dynamic
+    workflow_template: scoped-implementation
+    allocation:
+      mode: capability-based
+      max_parallel: 1
+      required_capabilities: []
+    workspace:
+      isolation: git-worktree
+      write_scope: []
+  verification:
+    risk_level: medium
+    profile: medium
+    required: []
+    conditional: []
+  context:
+    references: []
+    skills: []
+    budget_profile: standard
+  human_approval:
+    required_before_execution: true
+    required_before_acceptance: true
+  outputs: []
