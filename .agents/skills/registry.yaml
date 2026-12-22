@@ -1,0 +1,89 @@
+schema_version: 1
+registry_version: 1.0.0
+metadata_source: skill_frontmatter
+selection_policy:
+  always_load:
+    - framework-operating-contract
+    - skill-selection
+    - context-engineering
+    - minimal-implementation
+  specialized_skill_limit: context_budget
+  recursive_dependency_loading: false
+  require_tool_availability_check: true
+  require_provenance_in_attempt_manifest: true
+skills:
+  - id: framework-operating-contract
+    path: .agents/skills/framework-operating-contract/SKILL.md
+    version: 1.0.0
+  - id: framework-artifact-authoring
+    path: .agents/skills/framework-artifact-authoring/SKILL.md
+    version: 1.0.0
+  - id: skill-selection
+    path: .agents/skills/skill-selection/SKILL.md
+    version: 1.0.0
+  - id: context-engineering
+    path: .agents/skills/context-engineering/SKILL.md
+    version: 1.0.0
+  - id: minimal-implementation
+    path: .agents/skills/minimal-implementation/SKILL.md
+    version: 1.0.0
+  - id: requirement-discovery
+    path: .agents/skills/requirement-discovery/SKILL.md
+    version: 1.0.0
+  - id: brainstorming
+    path: .agents/skills/brainstorming/SKILL.md
+    version: 1.0.0
+  - id: domain-modeling
+    path: .agents/skills/domain-modeling/SKILL.md
+    version: 1.0.0
+  - id: technical-research
+    path: .agents/skills/technical-research/SKILL.md
+    version: 1.0.0
+  - id: solution-design
+    path: .agents/skills/solution-design/SKILL.md
+    version: 1.0.0
+  - id: task-planning
+    path: .agents/skills/task-planning/SKILL.md
+    version: 1.0.0
+  - id: api-interface-design
+    path: .agents/skills/api-interface-design/SKILL.md
+    version: 1.0.0
+  - id: codebase-understanding
+    path: .agents/skills/codebase-understanding/SKILL.md
+    version: 1.0.0
+  - id: incremental-implementation
+    path: .agents/skills/incremental-implementation/SKILL.md
+    version: 1.0.0
+  - id: test-driven-development
+    path: .agents/skills/test-driven-development/SKILL.md
+    version: 1.0.0
+  - id: systematic-debugging
+    path: .agents/skills/systematic-debugging/SKILL.md
+    version: 1.0.0
+  - id: refactoring
+    path: .agents/skills/refactoring/SKILL.md
+    version: 1.0.0
+  - id: frontend-engineering
+    path: .agents/skills/frontend-engineering/SKILL.md
+    version: 1.0.0
+  - id: ui-ux-design
+    path: .agents/skills/ui-ux-design/SKILL.md
+    version: 1.0.0
+  - id: accessibility-engineering
+    path: .agents/skills/accessibility-engineering/SKILL.md
+    version: 1.0.0
+  - id: visual-verification
+    path: .agents/skills/visual-verification/SKILL.md
+    version: 1.0.0
+  - id: security-review
+    path: .agents/skills/security-review/SKILL.md
+    version: 1.0.0
+  - id: performance-review
+    path: .agents/skills/performance-review/SKILL.md
+    version: 1.0.0
+  - id: code-review
+    path: .agents/skills/code-review/SKILL.md
+    version: 1.0.0
+  - id: risk-based-verification
+    path: .agents/skills/risk-based-verification/SKILL.md
+    version: 1.0.0
