@@ -1,0 +1,13 @@
+schema_version: "1.0"
+id: scoped-implementation
+description: "A bounded implementation task with focused validation."
+phases:
+  - id: prepare
+    steps: [load-task-context, inspect-relevant-code, confirm-write-scope]
+  - id: implement
+    steps: [make-scoped-change]
+  - id: verify
+    steps: [run-targeted-checks, summarize-evidence]
+  - id: review
+    steps: [independent-review-if-required]
+on_scope_change: pause-and-request-human-approval
