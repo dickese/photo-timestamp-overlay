@@ -1,0 +1,15 @@
+schema_version: "1.0"
+id: bug-fix
+description: "Fast path for a bounded defect; avoid unrelated redesign."
+phases:
+  - id: reproduce
+    steps: [confirm-symptom, capture-reproduction]
+  - id: diagnose
+    steps: [identify-root-cause, confirm-affected-scope]
+  - id: fix
+    steps: [implement-minimal-correction]
+  - id: regression
+    steps: [add-or-update-regression-check, run-targeted-tests]
+  - id: review
+    steps: [review-diff-and-evidence]
+on_scope_change: create-proposal-and-request-human-approval
