@@ -17,7 +17,31 @@ workspace:
   branch: "feature/branch"
   write_scope: []
 references: []
-skills: []
+skills:
+  - id: "framework-operating-contract"
+    version: "1.0.0"
+    path: ".agents/skills/framework-operating-contract/SKILL.md"
+    selection_reason: "Always-on framework governance."
+    source_repositories: []
+    estimated_tokens: 900
+  - id: "skill-selection"
+    version: "1.0.0"
+    path: ".agents/skills/skill-selection/SKILL.md"
+    selection_reason: "Always-on automatic skill routing."
+    source_repositories: []
+    estimated_tokens: 1000
+  - id: "context-engineering"
+    version: "1.0.0"
+    path: ".agents/skills/context-engineering/SKILL.md"
+    selection_reason: "Always-on bounded context compilation."
+    source_repositories: ["https://github.com/addyosmani/agent-skills", "https://github.com/affaan-m/ECC", "https://github.com/colbymchenry/codegraph"]
+    estimated_tokens: 1500
+  - id: "minimal-implementation"
+    version: "1.0.0"
+    path: ".agents/skills/minimal-implementation/SKILL.md"
+    selection_reason: "Always-on reuse and minimality constraint."
+    source_repositories: ["https://github.com/DietrichGebert/ponytail", "https://github.com/addyosmani/agent-skills"]
+    estimated_tokens: 800
 dependency_artifacts: []
 required_tools: []
 validation_commands: []
