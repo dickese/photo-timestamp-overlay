@@ -1,6 +1,6 @@
 ---
 name: framework-operating-contract
-description: Always apply framework authority, human approval, scope, and completion rules.
+description: Always use for every task. Enforce framework authority, human ownership, approval gates, scope, artifact contracts, and evidence-based completion.
 id: framework-operating-contract
 version: 1.0.0
 category: core
