@@ -1,6 +1,6 @@
 ---
 name: skill-selection
-description: Select relevant canonical skills for the current task and phase.
+description: Always use for every task. Select the smallest relevant canonical skill set by task intent, phase, triggers, exclusions, dependencies, and context budget.
 id: skill-selection
 version: 1.0.0
 category: core
