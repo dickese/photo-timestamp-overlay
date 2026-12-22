@@ -1,29 +1,96 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/dickese/agentic-development-framework/specifications/schemas/context-package.schema.json",
   "title": "Context Package",
   "type": "object",
   "additionalProperties": false,
-  "required": ["schema_version", "package_id", "task_id", "task_spec_version", "objective", "acceptance_criteria", "workspace", "budget_profile", "content_hash"],
+  "required": [
+    "schema_version",
+    "package_id",
+    "task_id",
+    "task_spec_version",
+    "objective",
+    "acceptance_criteria",
+    "workspace",
+    "budget_profile",
+    "content_hash"
+  ],
   "properties": {
     "schema_version": {"const": "1.0"},
     "package_id": {"type": "string", "minLength": 1},
     "task_id": {"type": "string", "minLength": 1},
     "step_id": {"type": ["string", "null"]},
     "attempt_id": {"type": "string"},
-    "created_at": {"type": ["string", "null"]},
+    "created_at": {"type": ["string", "null"], "format": "date-time"},
     "task_spec_version": {"type": "string", "minLength": 1},
     "objective": {"type": "string", "minLength": 1},
-    "scope": {"type": "object"},
-    "acceptance_criteria": {"type": "array"},
-    "constraints": {"type": "array"},
-    "workspace": {"type": "object", "required": ["repository", "commit"], "properties": {"repository": {"type": "string"}, "commit": {"type": "string"}, "branch": {"type": "string"}, "write_scope": {"type": "array"}}},
-    "references": {"type": "array"},
-    "skills": {"type": "array", "items": {"type": "object", "required": ["id", "version", "path", "selection_reason"], "properties": {"id": {"type": "string"}, "version": {"type": "string"}, "path": {"type": "string"}, "selection_reason": {"type": "string"}, "source_repositories": {"type": "array"}, "estimated_tokens": {"type": "integer"}}}},
-    "dependency_artifacts": {"type": "array"},
-    "required_tools": {"type": "array"},
-    "validation_commands": {"type": "array"},
+    "scope": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "in": {"type": "array", "items": {"type": "string"}},
+        "out": {"type": "array", "items": {"type": "string"}}
+      }
+    },
+    "acceptance_criteria": {"type": "array", "items": {"type": "string"}},
+    "constraints": {"type": "array", "items": {"type": "string"}},
+    "workspace": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["repository", "commit"],
+      "properties": {
+        "repository": {"type": "string", "minLength": 1},
+        "commit": {"type": "string", "minLength": 1},
+        "branch": {"type": "string"},
+        "write_scope": {"type": "array", "items": {"type": "string"}}
+      }
+    },
+    "references": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["uri", "purpose"],
+        "properties": {
+          "uri": {"type": "string", "minLength": 1},
+          "purpose": {"type": "string", "minLength": 1},
+          "priority": {"enum": ["P0", "P1", "P2", "P3"]},
+          "content_hash": {"type": "string"}
+        }
+      }
+    },
+    "skills": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "version", "selection_reason", "path"],
+        "properties": {
+          "id": {"type": "string", "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$"},
+          "version": {"type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"},
+          "path": {"type": "string"},
+          "selection_reason": {"type": "string", "minLength": 1},
+          "source_repositories": {"type": "array", "items": {"type": "string"}},
+          "estimated_tokens": {"type": "integer", "minimum": 0}
+        }
+      }
+    },
+    "dependency_artifacts": {"type": "array", "items": {"type": "string"}},
+    "required_tools": {"type": "array", "items": {"type": "string"}},
+    "validation_commands": {"type": "array", "items": {"type": "string"}},
     "output_contract": {"type": "string"},
-    "omitted_sources": {"type": "array"},
+    "omitted_sources": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["uri", "reason"],
+        "properties": {
+          "uri": {"type": "string"},
+          "reason": {"type": "string"}
+        }
+      }
+    },
     "budget_profile": {"enum": ["compact", "standard", "extended"]},
     "content_hash": {"type": "string", "pattern": "^sha256:[a-f0-9]{64}$"}
   }
