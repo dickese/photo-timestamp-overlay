@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Context Package",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "package_id", "task_id", "task_spec_version", "objective", "acceptance_criteria", "workspace", "budget_profile", "content_hash"],
+  "properties": {
+    "schema_version": {"const": "1.0"},
+    "package_id": {"type": "string", "minLength": 1},
+    "task_id": {"type": "string", "minLength": 1},
+    "step_id": {"type": ["string", "null"]},
+    "attempt_id": {"type": "string"},
+    "created_at": {"type": ["string", "null"]},
+    "task_spec_version": {"type": "string", "minLength": 1},
+    "objective": {"type": "string", "minLength": 1},
+    "scope": {"type": "object"},
+    "acceptance_criteria": {"type": "array"},
+    "constraints": {"type": "array"},
+    "workspace": {"type": "object", "required": ["repository", "commit"], "properties": {"repository": {"type": "string"}, "commit": {"type": "string"}, "branch": {"type": "string"}, "write_scope": {"type": "array"}}},
+    "references": {"type": "array"},
+    "skills": {"type": "array", "items": {"type": "object", "required": ["id", "version", "path", "selection_reason"], "properties": {"id": {"type": "string"}, "version": {"type": "string"}, "path": {"type": "string"}, "selection_reason": {"type": "string"}, "source_repositories": {"type": "array"}, "estimated_tokens": {"type": "integer"}}}},
+    "dependency_artifacts": {"type": "array"},
+    "required_tools": {"type": "array"},
+    "validation_commands": {"type": "array"},
+    "output_contract": {"type": "string"},
+    "omitted_sources": {"type": "array"},
+    "budget_profile": {"enum": ["compact", "standard", "extended"]},
+    "content_hash": {"type": "string", "pattern": "^sha256:[a-f0-9]{64}$"}
+  }
+}
