@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Framework Task",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "task"],
+  "properties": {
+    "schema_version": {"const": "1.0"},
+    "task": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "title", "type", "status", "scope", "acceptance_criteria", "execution", "verification"],
+      "properties": {
+        "id": {"type": "string", "minLength": 1},
+        "title": {"type": "string", "minLength": 1},
+        "type": {"enum": ["feature", "implementation", "bugfix", "visual", "refactor", "investigation"]},
+        "parent_id": {"type": ["string", "null"]},
+        "status": {"enum": ["draft", "ready", "in_progress", "blocked", "review", "done", "failed", "cancelled"]},
+        "priority": {"enum": ["low", "medium", "high", "critical"]},
+        "scope": {"type": "object", "required": ["in", "out"], "properties": {"in": {"type": "array", "items": {"type": "string"}}, "out": {"type": "array", "items": {"type": "string"}}}},
+        "requirements": {"type": "array", "items": {"type": "string"}},
+        "acceptance_criteria": {"type": "array", "minItems": 1, "items": {"type": "object", "required": ["id", "description"], "properties": {"id": {"type": "string"}, "description": {"type": "string"}, "verification": {"type": "string"}}}},
+        "dependencies": {"type": "array"},
+        "execution": {"type": "object", "required": ["strategy", "allocation"], "properties": {"strategy": {"const": "dynamic"}, "workflow_template": {"type": "string"}, "allocation": {"type": "object", "properties": {"mode": {"const": "capability-based"}, "max_parallel": {"type": "integer", "minimum": 1}, "required_capabilities": {"type": "array", "items": {"type": "string"}}}}, "workspace": {"type": "object", "properties": {"isolation": {"enum": ["git-worktree", "dedicated-workspace", "shared-readonly"]}, "write_scope": {"type": "array", "items": {"type": "string"}}}}}},
+        "verification": {"type": "object", "required": ["risk_level", "profile"], "properties": {"risk_level": {"enum": ["low", "medium", "high", "critical"]}, "profile": {"type": "string"}, "required": {"type": "array", "items": {"type": "string"}}, "conditional": {"type": "array", "items": {"type": "string"}}}},
+        "context": {"type": "object"},
+        "human_approval": {"type": "object"},
+        "outputs": {"type": "array", "items": {"type": "string"}}
+      }
+    }
+  }
+}
