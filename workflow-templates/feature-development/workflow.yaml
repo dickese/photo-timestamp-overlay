@@ -1,0 +1,20 @@
+schema_version: "1.0"
+id: feature-development
+description: "Human-approved feature delivery with parallel implementation only where contracts and ownership are independent."
+phases:
+  - id: analyze
+    steps: [load-approved-requirements, identify-constraints, confirm-acceptance]
+  - id: design
+    steps: [define-technical-contracts, identify-task-dependencies]
+    approval_gate: true
+  - id: implement
+    steps: [implement-independent-backend, implement-independent-frontend]
+    parallelism: conditional
+  - id: integrate
+    steps: [integrate-deliverables, resolve-contract-mismatches]
+  - id: verify
+    steps: [run-risk-profile-checks, review-evidence, visual-check-if-applicable]
+  - id: accept
+    steps: [human-acceptance]
+    approval_gate: true
+on_scope_change: pause-and-request-human-approval
