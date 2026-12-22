@@ -1,0 +1,27 @@
+schema_version: "1.0"
+package_id: "CTX-TASK-001-ATTEMPT-001"
+task_id: "TASK-001"
+step_id: null
+attempt_id: "ATTEMPT-001"
+created_at: null
+task_spec_version: "1.0"
+objective: "State the approved outcome for this execution."
+scope:
+  in: []
+  out: []
+acceptance_criteria: []
+constraints: []
+workspace:
+  repository: "owner/repository"
+  commit: "git-commit-sha"
+  branch: "feature/branch"
+  write_scope: []
+references: []
+skills: []
+dependency_artifacts: []
+required_tools: []
+validation_commands: []
+output_contract: "Describe required outputs and handoff expectations."
+omitted_sources: []
+budget_profile: standard
+content_hash: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
