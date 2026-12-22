@@ -1,6 +1,6 @@
 ---
 name: minimal-implementation
-description: Prefer reuse and minimal complete changes without weakening quality.
+description: Always use when evaluating or implementing a solution. Prefer existing project capabilities and minimal complete changes without weakening correctness or quality.
 id: minimal-implementation
 version: 1.0.0
 category: core
