@@ -1,0 +1,15 @@
+schema_version: "1.0"
+handoff:
+  from_task: TASK-001
+  from_step: null
+  to_task: TASK-002
+  status: completed
+  summary: "Concise outcome summary."
+  contracts: []
+  outputs: []
+  verification:
+    status: passed
+    evidence: []
+  constraints: []
+  unresolved_questions: []
+  source_context_package: null
