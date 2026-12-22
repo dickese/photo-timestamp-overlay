@@ -1,0 +1,15 @@
+schema_version: "1.0"
+id: refactoring
+description: "Improve internal structure while preserving externally observable behavior."
+phases:
+  - id: assess
+    steps: [identify-boundaries, inspect-existing-tests, record-invariants]
+  - id: prepare
+    steps: [add-characterization-tests-if-needed]
+  - id: refactor
+    steps: [apply-incremental-structural-changes]
+  - id: verify
+    steps: [run-regression-suite, inspect-diff]
+  - id: review
+    steps: [independent-review-if-risk-requires]
+on_scope_change: pause-and-request-human-approval
