@@ -1,36 +1,63 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# Photo Timestamp Overlay
 
-## Getting Started
+Demo gọn nhẹ để chèn thời gian và 3 dòng địa chỉ vào ảnh, xem trước trực tiếp và tải về JPG chất lượng cao. Toàn bộ xử lý ảnh diễn ra trên trình duyệt bằng HTML5 Canvas; không có backend, API hay cơ sở dữ liệu.
 
-First, run the development server:
+## Chạy nhanh
 
 ```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
+npm install
+npm run dev      # http://localhost:3000
+npm run typecheck
+npm test
+npm run build
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+## Cấu trúc
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+```text
+src/
+├── app/
+│   ├── globals.css          # Tailwind v4 + font hệ thống
+│   ├── layout.tsx           # Metadata, <html lang="vi">
+│   └── page.tsx             # Server Component: tiêu đề + <OverlayEditor />
+├── components/
+│   └── OverlayEditor.tsx    # Client Component: upload, form, preview, tải JPG
+├── lib/
+│   ├── overlayLayout.ts     # Pure logic: format, gom dòng, tính layout
+│   ├── overlayLayout.test.ts
+│   └── canvasRenderer.ts    # Browser-only: vẽ Canvas 2D + xuất JPEG
+└── types/
+    └── overlay.ts           # Types + DEFAULT_OVERLAY_CONFIG
+```
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+## Luồng xử lý
 
-## Learn More
+1. `OverlayEditor` nhận 1 ảnh, thời gian (`datetime-local`) và 3 ô địa chỉ.
+2. `buildOverlayLines()` chuẩn hóa thời gian thành `dd thg mm, yyyy HH:mm:ss` và trả về đúng 4 dòng theo thứ tự từ trên xuống: thời gian, số nhà + đường, xã/phường, thành phố.
+3. `calculateOverlayLayout()` tính scale, `x`, `baselineY`, `textAlign: "right"` cho từng dòng.
+4. `renderPhotoOverlay()` vẽ ảnh gốc ở đúng kích thước thực lên `<canvas>` rồi vẽ text theo layout.
+5. `canvasToJpegBlob()` mã hóa `image/jpeg` chất lượng `0.95` để tải xuống.
 
-To learn more about Next.js, take a look at the following resources:
+Mỗi khi ảnh hoặc nội dung thay đổi, effect trong `OverlayEditor` vẽ lại canvas. Ảnh xem trước chỉ bị thu nhỏ bằng CSS; canvas và tệp xuất ra luôn giữ kích thước gốc.
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+## Quy ước layout
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+- Khung chuẩn: `960 × 1280`.
+- `scale = naturalWidth / 960`; cỡ chữ, lề phải và bước dòng đều nhân theo `scale`.
+- `x = naturalWidth - rightMargin * scale`; mọi dòng dùng `textAlign = "right"`.
+- Thứ tự từ trên xuống: thời gian (dòng 1), số nhà + đường (dòng 2), xã/phường (dòng 3), thành phố (dòng 4).
+- Dòng cuối (dòng 4 — thành phố) cách đáy `(1280 - lastBaselineY) * scale`. Các dòng phía trên đi lên theo `baselineStep * scale`.
+  - Với ảnh đúng tỉ lệ 3:4, `baselineY` của dòng cuối đúng bằng `lastBaselineY * scale`.
+  - Với ảnh tỉ lệ khác, cách neo theo đáy giữ overlay nằm trong ảnh thay vì trôi ra ngoài canvas.
+- Mặc định: Roboto, 400, `#FFFFFF`, 40px, lề phải 8, baseline cuối 1270, bước 50. Không có stroke, shadow hay nền sau chữ.
 
-## Deploy on Vercel
+## Phạm vi demo
 
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
+- **Có (một ảnh / hàng đợi):** chọn, kéo thả hoặc dán ảnh, thêm nhiều ảnh vào hàng đợi (tối đa 20), 4 dòng nội dung, preview real-time, tải JPG và sao chép ảnh PNG.
+- **Có (batch, TASK-002):** xử lý cây folder đánh số, đọc file Excel `.xlsx` để ghép địa chỉ theo STT, sinh thời gian theo khung giờ Việt Nam (bỏ Chủ nhật) với khoảng cách ngẫu nhiên có hạt giống xác định trong dải cấu hình (mặc định 1–2 phút trong folder, 20–30 phút giữa folder; mốc rơi ngoài khung giờ được dời tới đầu khung hợp lệ kế tiếp), đối chiếu/sửa trực tiếp và xuất ZIP tuần tự (tối đa 500 ảnh/batch).
+- **Chưa có:** Google Drive, đọc EXIF, cấu hình style trên UI.
 
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+## Ghi chú
+
+- Canvas yêu cầu font `Roboto` được cài trên máy để hiển thị đúng thiết kế; nếu thiếu, trình duyệt tự fallback sang `Arial, sans-serif`. Demo không tải font từ mạng.
+- Unit test chỉ chạy trên logic thuần, môi trường Node, không cần DOM.
