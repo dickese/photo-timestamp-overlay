@@ -47,8 +47,8 @@ export default function Home() {
 
         <footer className="flex flex-col gap-1 border-t border-stone-200 pt-5 text-xs text-stone-500 sm:flex-row sm:items-center sm:justify-between">
           <p>
-            Demo: 1 ảnh mỗi lần · 4 dòng overlay · không backend, không lưu dữ
-            liệu.
+            Hàng đợi nhiều ảnh · 4 dòng overlay · xuất ZIP · không backend, ảnh
+            không rời khỏi trình duyệt.
           </p>
           <p>Next.js · Canvas 2D · Tailwind CSS</p>
         </footer>
