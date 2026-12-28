@@ -71,6 +71,7 @@ let httpStatus = null;
 let title = "";
 let footerText = "";
 let textExcerpt = "";
+let footerAssertion = { passed: false, missing: [] };
 let browserVersion = "unknown";
 
 const executablePath = resolveChromiumExecutable();
@@ -103,6 +104,18 @@ try {
   footerText = await page
     .$eval("footer", (element) => element.innerText ?? "")
     .catch(() => "");
+  const normalizedFooter = footerText.toLocaleLowerCase();
+  const requiredFooterPhrases = [
+    "hàng đợi nhiều ảnh",
+    "xuất zip",
+    "bốn dòng overlay",
+    "không có backend",
+    "cục bộ trong trình duyệt",
+  ];
+  footerAssertion = {
+    passed: requiredFooterPhrases.every((phrase) => normalizedFooter.includes(phrase)),
+    missing: requiredFooterPhrases.filter((phrase) => !normalizedFooter.includes(phrase)),
+  };
   textExcerpt = await page
     .$eval("body", (element) => (element.innerText ?? "").slice(0, 4000))
     .catch(() => "");
@@ -119,6 +132,7 @@ const report = {
   httpStatus,
   title,
   footerText,
+  footerAssertion,
   textExcerpt,
   consoleErrors,
   pageErrors,
@@ -132,4 +146,4 @@ const report = {
 writeFileSync(join(outDir, "report.json"), `${JSON.stringify(report, null, 2)}\n`, "utf8");
 console.log(JSON.stringify({ httpStatus, title, screenshot: join(outDir, "screenshot.png") }));
 
-process.exit(httpStatus === 200 ? 0 : 1);
+process.exit(httpStatus === 200 && footerAssertion.passed ? 0 : 1);
