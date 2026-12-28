@@ -36,6 +36,23 @@ import {
   renderPhotoOverlay,
 } from "@/lib/canvasRenderer";
 import { formatTimestamp } from "@/lib/overlayLayout";
+import {
+  createSession,
+  deleteEdit,
+  deleteSession,
+  getAsset,
+  getSession,
+  listEdits,
+  listFolders,
+  listSessions,
+  newSessionId,
+  SessionStorageError,
+  saveAsset,
+  updateSession,
+  upsertEdit,
+  upsertFolder,
+} from "@/lib/sessionRepository";
+import type { SessionRecord } from "@/types/session";
 import { readXlsxSheets } from "@/lib/xlsxReader";
 
 type AddressLines = [string, string, string];
@@ -43,8 +60,13 @@ type AddImagesSource = "file" | "paste";
 
 interface QueueItem {
   id: string;
-  image: HTMLImageElement;
+  /** Decoded image; null while a restored item has not been lazy-loaded yet. */
+  image: HTMLImageElement | null;
+  /** Object URL for `image`; empty while not loaded. */
   url: string;
+  /** Stable repository asset id; null when persistence is unavailable/failed. */
+  assetId: string | null;
+  loaded: boolean;
   name: string;
   width: number;
   height: number;
@@ -126,12 +148,28 @@ function renderQueueItem(
   canvas: HTMLCanvasElement,
   item: QueueItem,
 ): void {
+  if (!item.loaded || !item.image) {
+    throw new Error("Ảnh chưa được tải.");
+  }
   renderPhotoOverlay(
     canvas,
     item.image,
     parseDateTimeLocalValue(item.timestampValue),
     item.addressLines,
   );
+}
+
+function buildQueueSessionName(date: Date): string {
+  return `Phiên hàng đợi ${toDateTimeLocalValue(date).replace("T", " ")}`;
+}
+
+function buildBatchSessionName(date: Date): string {
+  return `Phiên batch ${toDateTimeLocalValue(date).replace("T", " ")}`;
+}
+
+function formatSessionUpdatedAt(iso: string): string {
+  const date = new Date(iso);
+  return Number.isNaN(date.getTime()) ? iso : date.toLocaleString("vi-VN");
 }
 
 function replaceAddressLine(
@@ -185,9 +223,9 @@ function buildAddErrorMessage(
   return parts.length > 0 ? parts.join(" ") : null;
 }
 
-/** Loads a File through an object URL; revokes the URL when decoding fails. */
+/** Loads a Blob/File through an object URL; revokes the URL when decoding fails. */
 function decodeImageFile(
-  file: File,
+  file: Blob,
 ): Promise<{ image: HTMLImageElement; url: string } | null> {
   return new Promise((resolve) => {
     const url = URL.createObjectURL(file);
@@ -274,6 +312,8 @@ interface BatchImage {
   name: string;
   archiveName: string;
   file: File;
+  /** Stable repository asset id; null until the original Blob is persisted. */
+  assetId: string | null;
   width: number | null;
   height: number | null;
   decodeError: string | null;
@@ -329,6 +369,79 @@ interface BatchExportResult {
   missingAddressFolders: BatchMissingAddressFolder[];
   unmatchedGroups: BatchUnmatchedSummary[];
   archiveFileName: string | null;
+}
+
+function serializeBatchSettings(
+  settings: BatchSettings,
+): Record<string, unknown> {
+  return {
+    startValue: settings.startValue,
+    intraMinSeconds: settings.intraMinSeconds,
+    intraMaxSeconds: settings.intraMaxSeconds,
+    interMinSeconds: settings.interMinSeconds,
+    interMaxSeconds: settings.interMaxSeconds,
+    morningStart: settings.morningStart,
+    morningEnd: settings.morningEnd,
+    afternoonStart: settings.afternoonStart,
+    afternoonEnd: settings.afternoonEnd,
+  };
+}
+
+function parseStoredBatchSettings(
+  value: Record<string, unknown> | null | undefined,
+): BatchSettings {
+  const base = buildInitialBatchSettings();
+  if (!value) {
+    return base;
+  }
+  const pick = (key: keyof BatchSettings): string =>
+    typeof value[key] === "string" ? (value[key] as string) : base[key];
+  return {
+    startValue: pick("startValue"),
+    intraMinSeconds: pick("intraMinSeconds"),
+    intraMaxSeconds: pick("intraMaxSeconds"),
+    interMinSeconds: pick("interMinSeconds"),
+    interMaxSeconds: pick("interMaxSeconds"),
+    morningStart: pick("morningStart"),
+    morningEnd: pick("morningEnd"),
+    afternoonStart: pick("afternoonStart"),
+    afternoonEnd: pick("afternoonEnd"),
+  };
+}
+
+function serializeBatchExcelInfo(
+  info: BatchExcelInfo,
+): Record<string, unknown> {
+  return {
+    fileName: info.fileName,
+    sheetName: info.sheetName,
+    headerRowNumber: info.headerRowNumber,
+    rowCount: info.rowCount,
+    duplicateStt: [...info.duplicateStt],
+  };
+}
+
+function parseStoredBatchExcelInfo(
+  value: Record<string, unknown> | null | undefined,
+): BatchExcelInfo | null {
+  if (!value) {
+    return null;
+  }
+  const text = (key: string): string =>
+    typeof value[key] === "string" ? (value[key] as string) : "";
+  const number = (key: string): number =>
+    typeof value[key] === "number" ? (value[key] as number) : 0;
+  return {
+    fileName: text("fileName"),
+    sheetName: text("sheetName"),
+    headerRowNumber: number("headerRowNumber"),
+    rowCount: number("rowCount"),
+    duplicateStt: Array.isArray(value.duplicateStt)
+      ? value.duplicateStt.filter(
+          (entry): entry is number => typeof entry === "number",
+        )
+      : [],
+  };
 }
 
 function buildInitialBatchSettings(): BatchSettings {
@@ -571,6 +684,14 @@ export default function OverlayEditor() {
   const [batchStatus, setBatchStatus] = useState<string | null>(null);
   const [batchError, setBatchError] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState(false);
+  const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+  const [recentQueueSessions, setRecentQueueSessions] = useState<
+    SessionRecord[]
+  >([]);
+  const [queueSessionError, setQueueSessionError] = useState<string | null>(
+    null,
+  );
+  const [storageUnavailable, setStorageUnavailable] = useState(false);
 
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const itemsRef = useRef<QueueItem[]>([]);
@@ -580,6 +701,13 @@ export default function OverlayEditor() {
   const nextItemIdRef = useRef(1);
   const pastedSequenceRef = useRef(0);
   const addChainRef = useRef<Promise<void>>(Promise.resolve());
+  const activeSessionIdRef = useRef<string | null>(null);
+  const storageUnavailableRef = useRef(false);
+  const autosaveTimerRef = useRef<number | null>(null);
+  const pendingAutosaveItemIdRef = useRef<string | null>(null);
+  const loadingQueueItemRef = useRef<Map<string, Promise<QueueItem | null>>>(
+    new Map(),
+  );
 
   // Revoke every remaining object URL when the editor unmounts, and ignore
   // decode callbacks that finish afterwards.
@@ -588,12 +716,380 @@ export default function OverlayEditor() {
 
     return () => {
       isMountedRef.current = false;
+      if (autosaveTimerRef.current !== null) {
+        window.clearTimeout(autosaveTimerRef.current);
+        autosaveTimerRef.current = null;
+      }
       for (const item of itemsRef.current) {
-        URL.revokeObjectURL(item.url);
+        if (item.url) {
+          URL.revokeObjectURL(item.url);
+        }
       }
       itemsRef.current = [];
     };
   }, []);
+
+  function setActiveSession(sessionId: string | null) {
+    activeSessionIdRef.current = sessionId;
+    setActiveSessionId(sessionId);
+  }
+
+  function reportStorageError(
+    cause: unknown,
+    options: { sessionSection?: boolean } = {},
+  ): void {
+    if (
+      cause instanceof SessionStorageError &&
+      cause.kind === "unavailable"
+    ) {
+      storageUnavailableRef.current = true;
+      if (isMountedRef.current) {
+        setStorageUnavailable(true);
+        if (options.sessionSection) {
+          setQueueSessionError(null);
+        }
+      }
+      return;
+    }
+
+    const message =
+      cause instanceof SessionStorageError
+        ? cause.message
+        : "Không lưu được dữ liệu. Vui lòng thử lại.";
+    if (!isMountedRef.current) {
+      return;
+    }
+    if (options.sessionSection) {
+      setQueueSessionError(message);
+    } else {
+      setError(message);
+    }
+  }
+
+  const refreshQueueSessions = useCallback(async () => {
+    try {
+      const sessions = await listSessions();
+      if (!isMountedRef.current) {
+        return;
+      }
+      setRecentQueueSessions(
+        sessions.filter((session) => session.kind === "queue"),
+      );
+      setQueueSessionError(null);
+    } catch (cause) {
+      reportStorageError(cause, { sessionSection: true });
+    }
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    listSessions()
+      .then((sessions) => {
+        if (cancelled || !isMountedRef.current) {
+          return;
+        }
+        setRecentQueueSessions(
+          sessions.filter((session) => session.kind === "queue"),
+        );
+        setQueueSessionError(null);
+      })
+      .catch((cause: unknown) => {
+        if (cancelled || !isMountedRef.current) {
+          return;
+        }
+        if (
+          cause instanceof SessionStorageError &&
+          cause.kind === "unavailable"
+        ) {
+          storageUnavailableRef.current = true;
+          setStorageUnavailable(true);
+        } else {
+          setQueueSessionError(
+            cause instanceof SessionStorageError
+              ? cause.message
+              : "Không đọc được danh sách phiên đã lưu.",
+          );
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  async function saveEditForItem(itemId: string): Promise<void> {
+    const sessionId = activeSessionIdRef.current;
+    if (!sessionId || storageUnavailableRef.current) {
+      return;
+    }
+    const index = itemsRef.current.findIndex((item) => item.id === itemId);
+    const item = itemsRef.current[index];
+    if (!item?.assetId) {
+      return;
+    }
+    try {
+      await upsertEdit({
+        sessionId,
+        assetId: item.assetId,
+        order: index,
+        folderNumber: null,
+        timestampValue: item.timestampValue,
+        addressLines: [
+          item.addressLines[0],
+          item.addressLines[1],
+          item.addressLines[2],
+        ],
+      });
+    } catch (cause) {
+      console.error("Autosaving queue metadata failed:", cause);
+      reportStorageError(cause);
+    }
+  }
+
+  function scheduleAutosave(itemId: string): void {
+    if (!activeSessionIdRef.current || storageUnavailableRef.current) {
+      return;
+    }
+    if (autosaveTimerRef.current !== null) {
+      window.clearTimeout(autosaveTimerRef.current);
+    }
+    pendingAutosaveItemIdRef.current = itemId;
+    autosaveTimerRef.current = window.setTimeout(() => {
+      autosaveTimerRef.current = null;
+      const pendingId = pendingAutosaveItemIdRef.current;
+      pendingAutosaveItemIdRef.current = null;
+      if (pendingId) {
+        void saveEditForItem(pendingId);
+      }
+    }, 400);
+  }
+
+  async function flushAutosave(): Promise<void> {
+    if (autosaveTimerRef.current !== null) {
+      window.clearTimeout(autosaveTimerRef.current);
+      autosaveTimerRef.current = null;
+    }
+    const pendingId = pendingAutosaveItemIdRef.current;
+    pendingAutosaveItemIdRef.current = null;
+    if (pendingId) {
+      await saveEditForItem(pendingId);
+    }
+  }
+
+  async function loadQueueItemById(
+    itemId: string,
+  ): Promise<QueueItem | null> {
+    const existing = loadingQueueItemRef.current.get(itemId);
+    if (existing) {
+      return existing;
+    }
+
+    const promise = (async (): Promise<QueueItem | null> => {
+      try {
+        const current = itemsRef.current.find((item) => item.id === itemId);
+        if (!current) {
+          return null;
+        }
+        if (current.loaded && current.image) {
+          return current;
+        }
+        if (!current.assetId) {
+          return null;
+        }
+
+        const asset = await getAsset(current.assetId);
+        if (!asset) {
+          return null;
+        }
+        const decoded = await decodeImageFile(asset.blob);
+        if (!decoded) {
+          return null;
+        }
+
+        const latest = itemsRef.current.find((item) => item.id === itemId);
+        if (!latest) {
+          URL.revokeObjectURL(decoded.url);
+          return null;
+        }
+        if (latest.loaded && latest.image) {
+          URL.revokeObjectURL(decoded.url);
+          return latest;
+        }
+
+        const loadedItem: QueueItem = {
+          ...latest,
+          image: decoded.image,
+          url: decoded.url,
+          loaded: true,
+          width: latest.width || decoded.image.naturalWidth,
+          height: latest.height || decoded.image.naturalHeight,
+        };
+        const next = itemsRef.current.map((item) =>
+          item.id === itemId ? loadedItem : item,
+        );
+        itemsRef.current = next;
+        if (isMountedRef.current) {
+          setItems(next);
+        }
+        return loadedItem;
+      } catch (cause) {
+        console.error("Lazy-loading queue image failed:", cause);
+        reportStorageError(cause);
+        return null;
+      } finally {
+        loadingQueueItemRef.current.delete(itemId);
+      }
+    })();
+
+    loadingQueueItemRef.current.set(itemId, promise);
+    return promise;
+  }
+
+  function releaseLoadedQueueItem(itemId: string): void {
+    if (selectedIdRef.current === itemId) {
+      return;
+    }
+    const current = itemsRef.current.find((item) => item.id === itemId);
+    if (!current?.loaded) {
+      return;
+    }
+    if (current.url) {
+      URL.revokeObjectURL(current.url);
+    }
+    const next = itemsRef.current.map((item) =>
+      item.id === itemId
+        ? { ...item, image: null, url: "", loaded: false }
+        : item,
+    );
+    itemsRef.current = next;
+    if (isMountedRef.current) {
+      setItems(next);
+    }
+  }
+
+  async function persistAcceptedQueueItems(
+    entries: readonly { itemId: string; file: File; name: string }[],
+  ): Promise<void> {
+    if (entries.length === 0 || storageUnavailableRef.current) {
+      return;
+    }
+
+    let createdSessionId: string | null = null;
+    if (!activeSessionIdRef.current) {
+      try {
+        const session = await createSession({
+          kind: "queue",
+          name: buildQueueSessionName(new Date()),
+        });
+        createdSessionId = session.id;
+        setActiveSession(session.id);
+      } catch (cause) {
+        console.error("Creating queue session failed:", cause);
+        reportStorageError(cause);
+        return;
+      }
+    }
+
+    const sessionId = activeSessionIdRef.current;
+    if (!sessionId) {
+      return;
+    }
+
+    let persistedAny = false;
+    for (const entry of entries) {
+      if (storageUnavailableRef.current || !isMountedRef.current) {
+        break;
+      }
+      const existing = itemsRef.current.find(
+        (item) => item.id === entry.itemId,
+      );
+      if (!existing || existing.assetId) {
+        continue;
+      }
+
+      const assetId = newSessionId();
+      try {
+        await saveAsset({
+          assetId,
+          blob: entry.file,
+          mimeType: entry.file.type || "application/octet-stream",
+          fileName: entry.name,
+          size: entry.file.size,
+          width: existing.width,
+          height: existing.height,
+          kind: "image",
+          createdAt: new Date().toISOString(),
+        });
+      } catch (cause) {
+        console.error("Persisting queue image failed:", cause);
+        reportStorageError(cause);
+        break;
+      }
+
+      // Link the in-memory item as soon as its asset exists so later edits
+      // can autosave and removal can delete its edit record.
+      const linkedItems = itemsRef.current.map((item) =>
+        item.id === entry.itemId ? { ...item, assetId } : item,
+      );
+      itemsRef.current = linkedItems;
+      if (isMountedRef.current) {
+        setItems(linkedItems);
+      }
+
+      const latestIndex = itemsRef.current.findIndex(
+        (item) => item.id === entry.itemId,
+      );
+      const latest = itemsRef.current[latestIndex];
+      if (!latest) {
+        continue;
+      }
+      try {
+        await upsertEdit({
+          sessionId,
+          assetId,
+          order: latestIndex,
+          folderNumber: null,
+          timestampValue: latest.timestampValue,
+          addressLines: [
+            latest.addressLines[0],
+            latest.addressLines[1],
+            latest.addressLines[2],
+          ],
+        });
+        persistedAny = true;
+      } catch (cause) {
+        console.error("Persisting queue edit failed:", cause);
+        reportStorageError(cause);
+        break;
+      }
+    }
+
+    if (
+      !persistedAny &&
+      createdSessionId !== null &&
+      activeSessionIdRef.current === createdSessionId
+    ) {
+      // Nothing was linked into the just-created session (e.g. quota on the
+      // first asset): remove it so it does not appear as a valid empty
+      // session in Recent Sessions. The queue itself stays usable in memory.
+      try {
+        await deleteSession(createdSessionId);
+        setActiveSession(null);
+      } catch {
+        // Best-effort cleanup; the storage error was already reported.
+      }
+    }
+
+    if (persistedAny && activeSessionIdRef.current === sessionId) {
+      try {
+        await updateSession(sessionId, {
+          imageCount: itemsRef.current.length,
+        });
+      } catch (cause) {
+        reportStorageError(cause);
+      }
+      await refreshQueueSessions();
+    }
+  }
 
   const addImages = useCallback(
     (files: File[], source: AddImagesSource) => {
@@ -613,6 +1109,8 @@ export default function OverlayEditor() {
       const addressSnapshotFromSelected: AddressLines | null = selected
         ? [...selected.addressLines]
         : null;
+      // addImages only runs from user events (file picker, drop, paste).
+      // eslint-disable-next-line react-hooks/purity
       const now = Date.now();
       const pasteTimestamp = toDateTimeLocalValue(new Date(now));
       const candidates: PendingCandidate[] = [];
@@ -667,6 +1165,11 @@ export default function OverlayEditor() {
             MAX_QUEUE_SIZE - itemsRef.current.length,
           );
           const accepted: QueueItem[] = [];
+          const persistEntries: {
+            itemId: string;
+            file: File;
+            name: string;
+          }[] = [];
           const failedToDecode: string[] = [];
           const overLimit: string[] = [];
 
@@ -683,15 +1186,23 @@ export default function OverlayEditor() {
             }
 
             remainingSlots -= 1;
+            const itemId = `photo-${nextItemIdRef.current++}`;
             accepted.push({
-              id: `photo-${nextItemIdRef.current++}`,
+              id: itemId,
               image: entry.result.image,
               url: entry.result.url,
+              assetId: null,
+              loaded: true,
               name: entry.candidate.name,
               width: entry.result.image.naturalWidth,
               height: entry.result.image.naturalHeight,
               timestampValue: entry.candidate.timestampValue,
               addressLines: [...resolvedAddressLines],
+            });
+            persistEntries.push({
+              itemId,
+              file: entry.candidate.file,
+              name: entry.candidate.name,
             });
           }
 
@@ -710,6 +1221,8 @@ export default function OverlayEditor() {
             buildAddErrorMessage(skippedNonImages, failedToDecode, overLimit),
           );
           setError(null);
+
+          await persistAcceptedQueueItems(persistEntries);
         })
         .catch((cause) => {
           console.error("Adding images failed:", cause);
@@ -718,6 +1231,8 @@ export default function OverlayEditor() {
           }
         });
     },
+    // persistAcceptedQueueItems only uses refs/stable setters (see its body).
+    // eslint-disable-next-line react-hooks/exhaustive-deps
     [],
   );
 
@@ -761,19 +1276,46 @@ export default function OverlayEditor() {
     ? formatTimestamp(parsedTimestamp)
     : null;
 
+  const selectedItemId = selectedItem?.id ?? null;
+  const selectedItemLoaded = selectedItem?.loaded ?? false;
+  const selectedItemAssetId = selectedItem?.assetId ?? null;
+
+  // Only the selected restored image is fetched/decoded; other queue items
+  // stay as metadata placeholders until selected or exported.
+  useEffect(() => {
+    if (!selectedItemId || selectedItemLoaded || !selectedItemAssetId) {
+      return;
+    }
+    let cancelled = false;
+    void loadQueueItemById(selectedItemId).then((loadedItem) => {
+      if (!cancelled && !loadedItem && isMountedRef.current) {
+        setError(
+          "Không đọc được ảnh đã lưu để xem trước. Hãy thử chọn ảnh khác hoặc nhập lại ảnh.",
+        );
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+    // loadQueueItemById reads the latest item from itemsRef, so selection
+    // identity + load state are the only meaningful triggers here.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedItemId, selectedItemLoaded, selectedItemAssetId]);
+
   // Real-time preview: coalesce redraws into the next animation frame whenever
   // the selected photo or any of its text fields changes.
   useEffect(() => {
     const canvas = canvasRef.current;
-    if (!canvas || !photo) {
+    if (!canvas || !photo || !photo.loaded || !photo.image) {
       return;
     }
 
+    const image = photo.image;
     const frameId = window.requestAnimationFrame(() => {
       try {
         renderPhotoOverlay(
           canvas,
-          photo.image,
+          image,
           parseDateTimeLocalValue(photo.timestampValue),
           photo.addressLines,
         );
@@ -859,7 +1401,16 @@ export default function OverlayEditor() {
     }
 
     const removed = itemsRef.current[index];
-    URL.revokeObjectURL(removed.url);
+    if (removed.url) {
+      URL.revokeObjectURL(removed.url);
+    }
+    if (pendingAutosaveItemIdRef.current === id) {
+      if (autosaveTimerRef.current !== null) {
+        window.clearTimeout(autosaveTimerRef.current);
+        autosaveTimerRef.current = null;
+      }
+      pendingAutosaveItemIdRef.current = null;
+    }
 
     const next = itemsRef.current.filter((item) => item.id !== id);
     itemsRef.current = next;
@@ -877,6 +1428,48 @@ export default function OverlayEditor() {
       draftAddressRef.current = removed.addressLines;
       setDraftAddressLines(removed.addressLines);
       setDraftTimestampValue(removed.timestampValue);
+    }
+
+    const sessionId = activeSessionIdRef.current;
+    if (sessionId && removed.assetId && !storageUnavailableRef.current) {
+      const removedAssetId = removed.assetId;
+      const removedIndex = index;
+      void (async () => {
+        try {
+          await deleteEdit(sessionId, removedAssetId);
+          // Renumber the edits that followed the removed image so stored
+          // order matches the visible queue order again.
+          for (
+            let order = removedIndex;
+            order < itemsRef.current.length;
+            order += 1
+          ) {
+            const shifted = itemsRef.current[order];
+            if (!shifted?.assetId) {
+              continue;
+            }
+            await upsertEdit({
+              sessionId,
+              assetId: shifted.assetId,
+              order,
+              folderNumber: null,
+              timestampValue: shifted.timestampValue,
+              addressLines: [
+                shifted.addressLines[0],
+                shifted.addressLines[1],
+                shifted.addressLines[2],
+              ],
+            });
+          }
+          await updateSession(sessionId, {
+            imageCount: itemsRef.current.length,
+          });
+          await refreshQueueSessions();
+        } catch (cause) {
+          console.error("Removing queue edit failed:", cause);
+          reportStorageError(cause);
+        }
+      })();
     }
   }
 
@@ -896,6 +1489,9 @@ export default function OverlayEditor() {
         item.id === id ? { ...item, timestampValue: value } : item,
       ),
     );
+    if (itemsRef.current.find((item) => item.id === id)?.assetId) {
+      scheduleAutosave(id);
+    }
   }
 
   function handleAddressChange(index: number, value: string) {
@@ -924,6 +1520,136 @@ export default function OverlayEditor() {
           : item,
       ),
     );
+    if (itemsRef.current.find((item) => item.id === id)?.assetId) {
+      scheduleAutosave(id);
+    }
+  }
+
+  async function handleOpenQueueSession(sessionId: string) {
+    if (isExporting || isCopying || isBatchExporting || isBatchCopying) {
+      return;
+    }
+    await flushAutosave();
+
+    try {
+      const edits = await listEdits(sessionId);
+      const restored: QueueItem[] = [];
+      for (const edit of edits) {
+        const asset = await getAsset(edit.assetId);
+        restored.push({
+          id: `photo-${nextItemIdRef.current++}`,
+          image: null,
+          url: "",
+          assetId: edit.assetId,
+          loaded: false,
+          name: asset?.fileName ?? "Ảnh đã lưu",
+          width: asset?.width ?? 0,
+          height: asset?.height ?? 0,
+          timestampValue: edit.timestampValue,
+          addressLines: [
+            edit.addressLines[0],
+            edit.addressLines[1],
+            edit.addressLines[2],
+          ],
+        });
+      }
+
+      for (const item of itemsRef.current) {
+        if (item.url) {
+          URL.revokeObjectURL(item.url);
+        }
+      }
+      itemsRef.current = restored;
+      setItems(restored);
+      setActiveSession(sessionId);
+      const first = restored[0] ?? null;
+      selectedIdRef.current = first ? first.id : null;
+      setSelectedId(first ? first.id : null);
+      setError(null);
+      setCopyStatus(null);
+      setQueueSessionError(null);
+    } catch (cause) {
+      console.error("Opening queue session failed:", cause);
+      reportStorageError(cause, { sessionSection: true });
+    }
+  }
+
+  async function handleNewQueueSession() {
+    if (isExporting || isCopying || isBatchExporting || isBatchCopying) {
+      return;
+    }
+    await flushAutosave();
+
+    for (const item of itemsRef.current) {
+      if (item.url) {
+        URL.revokeObjectURL(item.url);
+      }
+    }
+    if (selectedItem) {
+      draftAddressRef.current = selectedItem.addressLines;
+      setDraftAddressLines(selectedItem.addressLines);
+      setDraftTimestampValue(selectedItem.timestampValue);
+    }
+    itemsRef.current = [];
+    setItems([]);
+    selectedIdRef.current = null;
+    setSelectedId(null);
+    setActiveSession(null);
+    setError(null);
+    setCopyStatus(null);
+  }
+
+  async function handleDeleteQueueSession(sessionId: string) {
+    if (isExporting || isCopying || isBatchExporting || isBatchCopying) {
+      return;
+    }
+    await flushAutosave();
+
+    try {
+      const isActive = activeSessionIdRef.current === sessionId;
+      await deleteSession(sessionId);
+      if (isActive) {
+        for (const item of itemsRef.current) {
+          if (item.url) {
+            URL.revokeObjectURL(item.url);
+          }
+        }
+        if (selectedItem) {
+          draftAddressRef.current = selectedItem.addressLines;
+          setDraftAddressLines(selectedItem.addressLines);
+          setDraftTimestampValue(selectedItem.timestampValue);
+        }
+        itemsRef.current = [];
+        setItems([]);
+        selectedIdRef.current = null;
+        setSelectedId(null);
+        setActiveSession(null);
+      }
+      setQueueSessionError(null);
+      await refreshQueueSessions();
+    } catch (cause) {
+      console.error("Deleting queue session failed:", cause);
+      reportStorageError(cause, { sessionSection: true });
+    }
+  }
+
+  async function handleRenameQueueSession(
+    sessionId: string,
+    rawName: string,
+  ) {
+    const name = rawName.trim();
+    const current = recentQueueSessions.find((s) => s.id === sessionId);
+    if (!name || !current || name === current.name) {
+      return;
+    }
+    try {
+      await updateSession(sessionId, { name });
+      setQueueSessionError(null);
+      await refreshQueueSessions();
+    } catch (cause) {
+      console.error("Renaming queue session failed:", cause);
+      reportStorageError(cause, { sessionSection: true });
+    }
   }
 
   async function handleDownload() {
@@ -938,13 +1664,20 @@ export default function OverlayEditor() {
     setError(null);
 
     try {
+      const loadedItem = await loadQueueItemById(item.id);
+      if (!loadedItem?.image) {
+        setError(
+          "Không đọc được ảnh đã lưu để xuất JPG. Hãy thử chọn ảnh khác hoặc nhập lại ảnh.",
+        );
+        return;
+      }
       // Redraw synchronously so the export always reflects the latest inputs,
       // even if the preview's animation frame has not run yet.
       renderPhotoOverlay(
         canvas,
-        item.image,
-        parseDateTimeLocalValue(item.timestampValue),
-        item.addressLines,
+        loadedItem.image,
+        parseDateTimeLocalValue(loadedItem.timestampValue),
+        loadedItem.addressLines,
       );
 
       const blob = await canvasToJpegBlob(canvas);
@@ -953,7 +1686,7 @@ export default function OverlayEditor() {
 
       anchor.href = downloadUrl;
       anchor.download = buildDownloadFilename(
-        parseDateTimeLocalValue(item.timestampValue),
+        parseDateTimeLocalValue(loadedItem.timestampValue),
       );
       document.body.appendChild(anchor);
       anchor.click();
@@ -992,12 +1725,19 @@ export default function OverlayEditor() {
     setCopyStatus(null);
 
     try {
+      const loadedItem = await loadQueueItemById(item.id);
+      if (!loadedItem?.image) {
+        setError(
+          "Không đọc được ảnh đã lưu để sao chép. Hãy thử chọn ảnh khác hoặc nhập lại ảnh.",
+        );
+        return;
+      }
       // Render the selected item with its own overlay before encoding.
       renderPhotoOverlay(
         canvas,
-        item.image,
-        parseDateTimeLocalValue(item.timestampValue),
-        item.addressLines,
+        loadedItem.image,
+        parseDateTimeLocalValue(loadedItem.timestampValue),
+        loadedItem.addressLines,
       );
 
       const blob = await canvasToPngBlob(canvas);
@@ -1059,10 +1799,17 @@ export default function OverlayEditor() {
         const item = snapshot[index];
 
         try {
-          renderQueueItem(canvas, item);
+          const loadedItem = await loadQueueItemById(item.id);
+          if (!loadedItem) {
+            throw new Error(`Không đọc được ảnh đã lưu: ${item.name}`);
+          }
+          renderQueueItem(canvas, loadedItem);
           const blob = await canvasToJpegBlob(canvas);
           zip.file(archiveNames[index], blob);
           exportedCount += 1;
+          if (!item.loaded) {
+            releaseLoadedQueueItem(item.id);
+          }
         } catch (cause) {
           console.error("Queue image export failed:", cause);
           failedNames.push(item.name);
@@ -1218,7 +1965,11 @@ export default function OverlayEditor() {
         const deferred = deferreds[index];
 
         try {
-          renderQueueItem(canvas, item);
+          const loadedItem = await loadQueueItemById(item.id);
+          if (!loadedItem) {
+            throw new Error(`Không đọc được ảnh đã lưu: ${item.name}`);
+          }
+          renderQueueItem(canvas, loadedItem);
           const blob = await canvasToPngBlob(canvas);
           renderedBlobs.push(blob);
           deferred.resolve(blob);
@@ -1376,11 +2127,15 @@ export default function OverlayEditor() {
             ref={canvasRef}
             aria-label="Ảnh xem trước với lớp thời gian và địa chỉ"
             className={
-              photo
+              photo?.loaded
                 ? "block h-auto max-h-[68vh] w-auto max-w-full rounded-lg shadow-2xl shadow-black/40"
                 : "hidden"
             }
           />
+
+          {photo && !photo.loaded && (
+            <p className="text-sm text-stone-300">Đang tải ảnh…</p>
+          )}
 
           {isDragging && (
             <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center rounded-2xl bg-stone-950/70 text-sm font-medium text-white">
@@ -1532,12 +2287,25 @@ export default function OverlayEditor() {
                           : "border-transparent opacity-75 hover:opacity-100"
                       }`}
                     >
-                      {/* eslint-disable-next-line @next/next/no-img-element -- local object URLs are not compatible with next/image optimization */}
-                      <img
-                        src={item.url}
-                        alt=""
-                        className="aspect-square w-full object-cover"
-                      />
+                      {item.loaded && item.url ? (
+                        <>
+                          {/* eslint-disable-next-line @next/next/no-img-element -- local object URLs are not compatible with next/image optimization */}
+                          <img
+                            src={item.url}
+                            alt=""
+                            className="aspect-square w-full object-cover"
+                          />
+                        </>
+                      ) : (
+                        <span className="flex aspect-square w-full flex-col items-center justify-center gap-1 bg-stone-800 px-1 text-center text-stone-200">
+                          <span className="text-base font-semibold leading-none">
+                            {(item.name.trim()[0] ?? "?").toUpperCase()}
+                          </span>
+                          <span className="w-full truncate text-[10px] leading-tight text-stone-400">
+                            {item.name}
+                          </span>
+                        </span>
+                      )}
                     </button>
                     <button
                       type="button"
@@ -1566,6 +2334,106 @@ export default function OverlayEditor() {
               })}
             </ul>
           )}
+
+          <div className="mt-5 border-t border-stone-100 pt-4">
+            <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-xs font-semibold uppercase tracking-wide text-stone-500">
+                Phiên gần đây
+              </h3>
+              <button
+                type="button"
+                onClick={() => void handleNewQueueSession()}
+                disabled={isBusy}
+                className="rounded-lg border border-stone-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-stone-800 transition-colors hover:border-stone-400 hover:bg-stone-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-stone-900 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                Phiên mới
+              </button>
+            </div>
+
+            {storageUnavailable && (
+              <p className="mb-2 text-[11px] leading-5 text-stone-500">
+                Lưu trữ cục bộ (IndexedDB) không khả dụng — ảnh vẫn dùng được
+                trong phiên làm việc này nhưng sẽ không được lưu.
+              </p>
+            )}
+
+            {queueSessionError && (
+              <p
+                role="alert"
+                className="mb-2 rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-[11px] leading-5 text-red-700"
+              >
+                {queueSessionError}
+              </p>
+            )}
+
+            {recentQueueSessions.length === 0 ? (
+              <p className="text-[11px] leading-5 text-stone-400">
+                Chưa có phiên hàng đợi nào được lưu.
+              </p>
+            ) : (
+              <ul className="space-y-2" aria-label="Phiên hàng đợi gần đây">
+                {recentQueueSessions.map((session) => {
+                  const isActiveSession = session.id === activeSessionId;
+                  return (
+                    <li
+                      key={session.id}
+                      className="flex flex-wrap items-center gap-2 rounded-xl border border-stone-200 bg-stone-50 px-2.5 py-2"
+                    >
+                      <input
+                        type="text"
+                        defaultValue={session.name}
+                        aria-label={`Tên phiên ${session.name}`}
+                        title="Đổi tên phiên rồi bấm Tab hoặc ra ngoài để lưu"
+                        onBlur={(event) =>
+                          void handleRenameQueueSession(
+                            session.id,
+                            event.currentTarget.value,
+                          )
+                        }
+                        onKeyDown={(event) => {
+                          if (event.key === "Enter") {
+                            event.currentTarget.blur();
+                          }
+                        }}
+                        className="min-w-0 flex-1 rounded-lg border border-transparent bg-transparent px-1.5 py-1 text-xs font-medium text-stone-800 transition-colors focus:border-stone-300 focus:bg-white focus:outline-none"
+                      />
+                      <span className="text-[11px] text-stone-500">
+                        {formatSessionUpdatedAt(session.updatedAt)} ·{" "}
+                        {session.imageCount} ảnh
+                      </span>
+                      {isActiveSession && (
+                        <span className="rounded-full bg-stone-900 px-2 py-0.5 text-[10px] font-semibold text-white">
+                          Đang mở
+                        </span>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void handleOpenQueueSession(session.id)
+                        }
+                        disabled={isBusy}
+                        aria-label={`Mở phiên ${session.name}`}
+                        className="rounded-lg border border-stone-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-stone-800 transition-colors hover:border-stone-400 hover:bg-stone-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-stone-900 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-40"
+                      >
+                        Mở
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void handleDeleteQueueSession(session.id)
+                        }
+                        disabled={isBusy}
+                        aria-label={`Xóa phiên ${session.name}`}
+                        className="rounded-lg border border-red-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-red-700 transition-colors hover:bg-red-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-red-700 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-40"
+                      >
+                        Xóa
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </div>
         </div>
       </div>
 
@@ -1777,8 +2645,26 @@ function BatchPanel() {
   const [exportResult, setExportResult] = useState<BatchExportResult | null>(
     null,
   );
+  const [activeBatchSessionId, setActiveBatchSessionId] = useState<
+    string | null
+  >(null);
+  const [recentBatchSessions, setRecentBatchSessions] = useState<
+    SessionRecord[]
+  >([]);
+  const [batchSessionError, setBatchSessionError] = useState<string | null>(
+    null,
+  );
+  const [batchStorageUnavailable, setBatchStorageUnavailable] = useState(false);
 
   const foldersRef = useRef<BatchFolder[]>([]);
+  const settingsRef = useRef<BatchSettings>(settings);
+  const excelInfoRef = useRef<BatchExcelInfo | null>(null);
+  const excelAssetIdRef = useRef<string | null>(null);
+  const activeBatchSessionIdRef = useRef<string | null>(null);
+  const batchStorageUnavailableRef = useRef(false);
+  const batchAutosaveTimerRef = useRef<number | null>(null);
+  const batchPersistPendingRef = useRef(false);
+  const batchPersistChainRef = useRef<Promise<void>>(Promise.resolve());
   const addressMapRef = useRef<Map<number, AddressLines> | null>(null);
   const isMountedRef = useRef(false);
   const loadGenerationRef = useRef(0);
@@ -1798,12 +2684,298 @@ function BatchPanel() {
       loadGenerationRef.current += 1;
       excelGenerationRef.current += 1;
       exportAbortRef.current = true;
+      if (batchAutosaveTimerRef.current !== null) {
+        window.clearTimeout(batchAutosaveTimerRef.current);
+        batchAutosaveTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    listSessions()
+      .then((sessions) => {
+        if (cancelled || !isMountedRef.current) {
+          return;
+        }
+        setRecentBatchSessions(
+          sessions.filter((session) => session.kind === "batch"),
+        );
+        setBatchSessionError(null);
+      })
+      .catch((cause: unknown) => {
+        if (cancelled || !isMountedRef.current) {
+          return;
+        }
+        if (
+          cause instanceof SessionStorageError &&
+          cause.kind === "unavailable"
+        ) {
+          batchStorageUnavailableRef.current = true;
+          setBatchStorageUnavailable(true);
+        } else {
+          setBatchSessionError(
+            cause instanceof SessionStorageError
+              ? cause.message
+              : "Không đọc được danh sách phiên đã lưu.",
+          );
+        }
+      });
+    return () => {
+      cancelled = true;
     };
   }, []);
 
   function commitFolders(next: BatchFolder[]): void {
     foldersRef.current = next;
     setFolders(next);
+  }
+
+  function commitSettings(next: BatchSettings): void {
+    settingsRef.current = next;
+    setSettings(next);
+  }
+
+  function commitExcelInfo(next: BatchExcelInfo | null): void {
+    excelInfoRef.current = next;
+    setExcelInfo(next);
+  }
+
+  function setActiveBatchSession(sessionId: string | null): void {
+    activeBatchSessionIdRef.current = sessionId;
+    setActiveBatchSessionId(sessionId);
+  }
+
+  function reportBatchStorageError(cause: unknown): void {
+    if (
+      cause instanceof SessionStorageError &&
+      cause.kind === "unavailable"
+    ) {
+      batchStorageUnavailableRef.current = true;
+      if (isMountedRef.current) {
+        setBatchStorageUnavailable(true);
+        setBatchSessionError(null);
+      }
+      return;
+    }
+    if (!isMountedRef.current) {
+      return;
+    }
+    setBatchSessionError(
+      cause instanceof SessionStorageError
+        ? cause.message
+        : "Không lưu được dữ liệu. Vui lòng thử lại.",
+    );
+  }
+
+  const refreshBatchSessions = useCallback(async () => {
+    try {
+      const sessions = await listSessions();
+      if (!isMountedRef.current) {
+        return;
+      }
+      setRecentBatchSessions(
+        sessions.filter((session) => session.kind === "batch"),
+      );
+      setBatchSessionError(null);
+    } catch (cause) {
+      reportBatchStorageError(cause);
+    }
+  }, []);
+
+  function cancelScheduledBatchPersist(): void {
+    if (batchAutosaveTimerRef.current !== null) {
+      window.clearTimeout(batchAutosaveTimerRef.current);
+      batchAutosaveTimerRef.current = null;
+    }
+    batchPersistPendingRef.current = false;
+  }
+
+  /** Detaches the in-memory batch from its saved session without deleting it. */
+  function detachBatchSession(): void {
+    cancelScheduledBatchPersist();
+    setActiveBatchSession(null);
+  }
+
+  /**
+   * Persists the current in-memory batch snapshot: saves each original image
+   * Blob once (assigning assetIds), then folder/edit records and the session
+   * summary/settings/Excel info. Serialized through a promise chain so a
+   * debounced save never overlaps an import-time save.
+   */
+  function persistBatchSnapshot(): Promise<void> {
+    batchPersistPendingRef.current = false;
+    const run = async (): Promise<void> => {
+      if (!isMountedRef.current || batchStorageUnavailableRef.current) {
+        return;
+      }
+      const snapshotFolders = foldersRef.current;
+      const snapshotSettings = settingsRef.current;
+      const snapshotExcelInfo = excelInfoRef.current;
+      const totalImages = snapshotFolders.reduce(
+        (sum, folder) => sum + folder.images.length,
+        0,
+      );
+      if (
+        !activeBatchSessionIdRef.current &&
+        snapshotFolders.length === 0 &&
+        snapshotExcelInfo === null
+      ) {
+        return;
+      }
+
+      try {
+        if (!activeBatchSessionIdRef.current) {
+          const session = await createSession({
+            kind: "batch",
+            name: buildBatchSessionName(new Date()),
+            settings: serializeBatchSettings(snapshotSettings),
+            excelInfo: snapshotExcelInfo
+              ? serializeBatchExcelInfo(snapshotExcelInfo)
+              : null,
+            excelAssetId: excelAssetIdRef.current,
+          });
+          setActiveBatchSession(session.id);
+        }
+        const sessionId = activeBatchSessionIdRef.current;
+        if (!sessionId) {
+          return;
+        }
+
+        let assignedAny = false;
+        for (const folder of snapshotFolders) {
+          for (const image of folder.images) {
+            if (image.assetId || batchStorageUnavailableRef.current) {
+              continue;
+            }
+            const assetId = newSessionId();
+            await saveAsset({
+              assetId,
+              blob: image.file,
+              mimeType: image.file.type || "application/octet-stream",
+              fileName: image.name,
+              size: image.file.size,
+              width: image.width ?? 0,
+              height: image.height ?? 0,
+              kind: "image",
+              createdAt: new Date().toISOString(),
+            });
+            image.assetId = assetId;
+            assignedAny = true;
+          }
+        }
+        if (assignedAny && isMountedRef.current) {
+          commitFolders(
+            snapshotFolders.map((folder) => ({
+              ...folder,
+              images: folder.images.map((image) => ({ ...image })),
+            })),
+          );
+        }
+
+        for (const folder of snapshotFolders) {
+          await upsertFolder({
+            sessionId,
+            folderNumber: folder.folderNumber,
+            label: folder.label,
+            addressLines: [
+              folder.addressLines[0],
+              folder.addressLines[1],
+              folder.addressLines[2],
+            ],
+            missingAddress: folder.missingAddress,
+          });
+          for (let index = 0; index < folder.images.length; index += 1) {
+            const image = folder.images[index];
+            if (!image.assetId) {
+              continue;
+            }
+            await upsertEdit({
+              sessionId,
+              assetId: image.assetId,
+              order: index,
+              folderNumber: folder.folderNumber,
+              timestampValue: image.timestampValue,
+              addressLines: ["", "", ""],
+            });
+          }
+        }
+
+        await updateSession(sessionId, {
+          settings: serializeBatchSettings(snapshotSettings),
+          excelInfo: snapshotExcelInfo
+            ? serializeBatchExcelInfo(snapshotExcelInfo)
+            : null,
+          excelAssetId: excelAssetIdRef.current,
+          imageCount: totalImages,
+        });
+        if (isMountedRef.current) {
+          setBatchSessionError(null);
+        }
+        await refreshBatchSessions();
+      } catch (cause) {
+        console.error("Persisting batch session failed:", cause);
+        reportBatchStorageError(cause);
+      }
+    };
+
+    const chained = batchPersistChainRef.current.then(run, run);
+    batchPersistChainRef.current = chained;
+    return chained;
+  }
+
+  function scheduleBatchPersist(): void {
+    if (batchStorageUnavailableRef.current) {
+      return;
+    }
+    batchPersistPendingRef.current = true;
+    if (batchAutosaveTimerRef.current !== null) {
+      window.clearTimeout(batchAutosaveTimerRef.current);
+    }
+    batchAutosaveTimerRef.current = window.setTimeout(() => {
+      batchAutosaveTimerRef.current = null;
+      void persistBatchSnapshot();
+    }, 400);
+  }
+
+  async function flushBatchPersist(): Promise<void> {
+    if (batchAutosaveTimerRef.current !== null) {
+      window.clearTimeout(batchAutosaveTimerRef.current);
+      batchAutosaveTimerRef.current = null;
+    }
+    if (batchPersistPendingRef.current) {
+      await persistBatchSnapshot();
+    }
+  }
+
+  /**
+   * Importing a new folder tree replaces the in-memory batch, so it also
+   * replaces the saved session: a fresh session is created (keeping the
+   * Excel asset/info) and the old one deleted, which also cleans up its
+   * now-unreferenced image assets.
+   */
+  async function recycleBatchSessionForNewFolders(): Promise<void> {
+    const oldSessionId = activeBatchSessionIdRef.current;
+    if (!oldSessionId || batchStorageUnavailableRef.current) {
+      return;
+    }
+    cancelScheduledBatchPersist();
+    try {
+      const session = await createSession({
+        kind: "batch",
+        name: buildBatchSessionName(new Date()),
+        settings: serializeBatchSettings(settingsRef.current),
+        excelInfo: excelInfoRef.current
+          ? serializeBatchExcelInfo(excelInfoRef.current)
+          : null,
+        excelAssetId: excelAssetIdRef.current,
+      });
+      setActiveBatchSession(session.id);
+      await deleteSession(oldSessionId);
+    } catch (cause) {
+      console.error("Recycling batch session failed:", cause);
+      reportBatchStorageError(cause);
+    }
   }
 
   async function handleBatchFolderChange(
@@ -1836,6 +3008,7 @@ function BatchPanel() {
 
     if (grouping.totalImages === 0) {
       commitFolders([]);
+      detachBatchSession();
       setIsLoadingImages(false);
       setBatchError("Không tìm thấy ảnh hợp lệ trong cây folder đã chọn.");
       return;
@@ -1843,6 +3016,7 @@ function BatchPanel() {
 
     if (grouping.totalImages > MAX_BATCH_IMAGES) {
       commitFolders([]);
+      detachBatchSession();
       setIsLoadingImages(false);
       setBatchError(
         `Cây folder có ${grouping.totalImages} ảnh, vượt giới hạn ${MAX_BATCH_IMAGES} ảnh mỗi batch. Hãy chia nhỏ rồi thử lại.`,
@@ -1852,6 +3026,7 @@ function BatchPanel() {
 
     if (matchedImageCount === 0) {
       commitFolders([]);
+      detachBatchSession();
       setIsLoadingImages(false);
       setBatchError(
         "Không có folder nào bắt đầu bằng số thứ tự (ví dụ: 1, 2, 3…). Hãy chọn đúng cây folder đánh số.",
@@ -1860,13 +3035,13 @@ function BatchPanel() {
     }
 
     // Prefill today's date at 08:45 on first use (client event handler only).
-    let scheduleSettings = settings;
+    let scheduleSettings = settingsRef.current;
     if (scheduleSettings.startValue.trim() === "") {
       scheduleSettings = {
         ...scheduleSettings,
         startValue: defaultBatchStartValue(),
       };
-      setSettings(scheduleSettings);
+      commitSettings(scheduleSettings);
     }
 
     setIsLoadingImages(true);
@@ -1915,6 +3090,7 @@ function BatchPanel() {
             name: image.name,
             archiveName: archiveNames[index] ?? image.name,
             file: image.file,
+            assetId: null,
             width: dimensions ? dimensions.width : null,
             height: dimensions ? dimensions.height : null,
             decodeError: dimensions
@@ -1941,6 +3117,10 @@ function BatchPanel() {
       );
       commitFolders(scheduled.folders);
       setScheduleError(scheduled.error);
+      await recycleBatchSessionForNewFolders();
+      if (isMountedRef.current && generation === loadGenerationRef.current) {
+        await persistBatchSnapshot();
+      }
     } catch (cause) {
       console.error("Batch folder load failed:", cause);
       if (isMountedRef.current && generation === loadGenerationRef.current) {
@@ -1996,7 +3176,7 @@ function BatchPanel() {
       }
 
       addressMapRef.current = selected.mapping.map;
-      setExcelInfo({
+      commitExcelInfo({
         fileName: file.name,
         sheetName: selected.sheetName,
         headerRowNumber:
@@ -2009,6 +3189,32 @@ function BatchPanel() {
       commitFolders(
         replaceBatchAddresses(foldersRef.current, selected.mapping.map),
       );
+
+      if (!batchStorageUnavailableRef.current) {
+        const excelAssetId = newSessionId();
+        try {
+          await saveAsset({
+            assetId: excelAssetId,
+            blob: file,
+            mimeType:
+              file.type ||
+              "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            fileName: file.name,
+            size: file.size,
+            width: 0,
+            height: 0,
+            kind: "excel",
+            createdAt: new Date().toISOString(),
+          });
+          excelAssetIdRef.current = excelAssetId;
+        } catch (cause) {
+          console.error("Persisting batch Excel file failed:", cause);
+          reportBatchStorageError(cause);
+        }
+        if (isMountedRef.current && generation === excelGenerationRef.current) {
+          await persistBatchSnapshot();
+        }
+      }
     } catch (cause) {
       console.error("Excel read failed:", cause);
       if (isMountedRef.current && generation === excelGenerationRef.current) {
@@ -2024,13 +3230,14 @@ function BatchPanel() {
   }
 
   function handleBatchSettingsChange(patch: Partial<BatchSettings>): void {
-    const nextSettings = { ...settings, ...patch };
-    setSettings(nextSettings);
+    const nextSettings = { ...settingsRef.current, ...patch };
+    commitSettings(nextSettings);
     setExportResult(null);
 
     const scheduled = applyScheduleToFolders(foldersRef.current, nextSettings);
     commitFolders(scheduled.folders);
     setScheduleError(scheduled.error);
+    scheduleBatchPersist();
   }
 
   function handleBatchAddressChange(
@@ -2053,6 +3260,7 @@ function BatchPanel() {
           : folder,
       ),
     );
+    scheduleBatchPersist();
   }
 
   function handleBatchTimestampChange(
@@ -2075,6 +3283,7 @@ function BatchPanel() {
           : folder,
       ),
     );
+    scheduleBatchPersist();
   }
 
   function handleBatchClear(): void {
@@ -2085,11 +3294,17 @@ function BatchPanel() {
     loadGenerationRef.current += 1;
     excelGenerationRef.current += 1;
     addressMapRef.current = null;
+    excelAssetIdRef.current = null;
+
+    // Clearing the in-memory batch detaches it from the saved session; the
+    // saved session itself stays in Recent Sessions until deleted there.
+    cancelScheduledBatchPersist();
+    setActiveBatchSession(null);
 
     commitFolders([]);
     setUnmatchedSummaries([]);
     setSkippedFileCount(0);
-    setExcelInfo(null);
+    commitExcelInfo(null);
     setExcelError(null);
     setBatchError(null);
     setScheduleError(null);
@@ -2103,6 +3318,177 @@ function BatchPanel() {
     }
     if (batchExcelInputRef.current) {
       batchExcelInputRef.current.value = "";
+    }
+  }
+
+  async function handleNewBatchSession(): Promise<void> {
+    if (isExportingBatch || isLoadingImages || isLoadingExcel) {
+      return;
+    }
+    await flushBatchPersist();
+    handleBatchClear();
+  }
+
+  async function handleOpenBatchSession(sessionId: string): Promise<void> {
+    if (isExportingBatch || isLoadingImages || isLoadingExcel) {
+      return;
+    }
+    await flushBatchPersist();
+
+    loadGenerationRef.current += 1;
+    excelGenerationRef.current += 1;
+
+    try {
+      const session = await getSession(sessionId);
+      if (!session) {
+        setBatchSessionError("Phiên đã lưu không còn tồn tại.");
+        await refreshBatchSessions();
+        return;
+      }
+      const folderRecords = await listFolders(sessionId);
+      const editRecords = await listEdits(sessionId);
+
+      // Rebuild folders/images from metadata only; original Blobs are wrapped
+      // in File objects without decoding (export still decodes sequentially).
+      let imageSequence = 0;
+      const restoredFolders: BatchFolder[] = [];
+      for (const folderRecord of folderRecords) {
+        const folderEdits = editRecords
+          .filter((edit) => edit.folderNumber === folderRecord.folderNumber)
+          .sort((a, b) => a.order - b.order);
+        const images: BatchImage[] = [];
+        for (const edit of folderEdits) {
+          const asset = await getAsset(edit.assetId);
+          const name = asset?.fileName ?? "Ảnh đã lưu";
+          const width = asset?.width ?? 0;
+          const height = asset?.height ?? 0;
+          const file = asset
+            ? new File([asset.blob], name, {
+                type: asset.mimeType || asset.blob.type || "image/jpeg",
+              })
+            : new File([], name, { type: "image/jpeg" });
+          imageSequence += 1;
+          images.push({
+            id: `batch-image-${imageSequence}`,
+            name,
+            archiveName: name,
+            file,
+            assetId: edit.assetId,
+            width: width > 0 ? width : null,
+            height: height > 0 ? height : null,
+            decodeError:
+              asset && width > 0 && height > 0
+                ? null
+                : "Không đọc được ảnh (tệp hỏng hoặc định dạng không được trình duyệt hỗ trợ).",
+            timestampValue: edit.timestampValue,
+          });
+        }
+        const archiveNames = dedupeArchiveNames(images.map((i) => i.name));
+        images.forEach((image, index) => {
+          image.archiveName = archiveNames[index] ?? image.name;
+        });
+        restoredFolders.push({
+          folderNumber: folderRecord.folderNumber,
+          label: folderRecord.label,
+          addressLines: [
+            folderRecord.addressLines[0],
+            folderRecord.addressLines[1],
+            folderRecord.addressLines[2],
+          ],
+          missingAddress: folderRecord.missingAddress,
+          images,
+        });
+      }
+
+      commitFolders(restoredFolders);
+      commitSettings(parseStoredBatchSettings(session.settings));
+      const restoredExcelInfo = parseStoredBatchExcelInfo(session.excelInfo);
+      commitExcelInfo(restoredExcelInfo);
+      excelAssetIdRef.current = session.excelAssetId ?? null;
+
+      // Rebuilding the address map needs the original Excel rows (a later
+      // folder import or re-import relies on them); read back only the saved
+      // Excel Blob for this session. Folder addresses already came from the
+      // folder records, so a failure here only affects future imports.
+      addressMapRef.current = new Map(
+        restoredFolders.map((folder) => [
+          folder.folderNumber,
+          [...folder.addressLines] as AddressLines,
+        ]),
+      );
+      if (session.excelAssetId) {
+        try {
+          const excelAsset = await getAsset(session.excelAssetId);
+          if (excelAsset) {
+            const buffer = await excelAsset.blob.arrayBuffer();
+            const sheets = await readXlsxSheets(buffer);
+            for (const sheet of sheets) {
+              const mapping = extractAddressMapping(sheet.rows);
+              if (mapping.headerRowIndex !== null) {
+                addressMapRef.current = mapping.map;
+                break;
+              }
+            }
+          }
+        } catch (cause) {
+          console.error("Rebuilding batch address map failed:", cause);
+        }
+      }
+
+      setActiveBatchSession(sessionId);
+      setUnmatchedSummaries([]);
+      setSkippedFileCount(0);
+      setExcelError(null);
+      setBatchError(null);
+      setScheduleError(null);
+      setExportResult(null);
+      setExportProgress(null);
+      setBatchSessionError(null);
+    } catch (cause) {
+      console.error("Opening batch session failed:", cause);
+      reportBatchStorageError(cause);
+    }
+  }
+
+  async function handleDeleteBatchSession(sessionId: string): Promise<void> {
+    if (isExportingBatch || isLoadingImages || isLoadingExcel) {
+      return;
+    }
+    const isActive = activeBatchSessionIdRef.current === sessionId;
+    if (isActive) {
+      cancelScheduledBatchPersist();
+    } else {
+      await flushBatchPersist();
+    }
+    try {
+      await deleteSession(sessionId);
+      if (isActive && isMountedRef.current) {
+        handleBatchClear();
+      }
+      setBatchSessionError(null);
+      await refreshBatchSessions();
+    } catch (cause) {
+      console.error("Deleting batch session failed:", cause);
+      reportBatchStorageError(cause);
+    }
+  }
+
+  async function handleRenameBatchSession(
+    sessionId: string,
+    rawName: string,
+  ): Promise<void> {
+    const name = rawName.trim();
+    const current = recentBatchSessions.find((s) => s.id === sessionId);
+    if (!name || !current || name === current.name) {
+      return;
+    }
+    try {
+      await updateSession(sessionId, { name });
+      setBatchSessionError(null);
+      await refreshBatchSessions();
+    } catch (cause) {
+      console.error("Renaming batch session failed:", cause);
+      reportBatchStorageError(cause);
     }
   }
 
@@ -2298,6 +3684,102 @@ function BatchPanel() {
         Việt Nam (bỏ Chủ nhật) với khoảng cách ngẫu nhiên có hạt giống cố định
         để bạn đối chiếu, sửa trực tiếp rồi mới xuất ZIP.
       </p>
+
+      <div className="mb-5 border-b border-stone-100 pb-4">
+        <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+          <h3 className="text-xs font-semibold uppercase tracking-wide text-stone-500">
+            Phiên batch gần đây
+          </h3>
+          <button
+            type="button"
+            onClick={() => void handleNewBatchSession()}
+            disabled={batchBusy}
+            className="rounded-lg border border-stone-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-stone-800 transition-colors hover:border-stone-400 hover:bg-stone-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-stone-900 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            Phiên mới
+          </button>
+        </div>
+
+        {batchStorageUnavailable && (
+          <p className="mb-2 text-[11px] leading-5 text-stone-500">
+            Lưu trữ cục bộ (IndexedDB) không khả dụng — batch vẫn dùng được
+            trong phiên làm việc này nhưng sẽ không được lưu.
+          </p>
+        )}
+
+        {batchSessionError && (
+          <p
+            role="alert"
+            className="mb-2 rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-[11px] leading-5 text-red-700"
+          >
+            {batchSessionError}
+          </p>
+        )}
+
+        {recentBatchSessions.length === 0 ? (
+          <p className="text-[11px] leading-5 text-stone-400">
+            Chưa có phiên batch nào được lưu.
+          </p>
+        ) : (
+          <ul className="space-y-2" aria-label="Phiên batch gần đây">
+            {recentBatchSessions.map((session) => {
+              const isActiveSession = session.id === activeBatchSessionId;
+              return (
+                <li
+                  key={session.id}
+                  className="flex flex-wrap items-center gap-2 rounded-xl border border-stone-200 bg-stone-50 px-2.5 py-2"
+                >
+                  <input
+                    type="text"
+                    defaultValue={session.name}
+                    aria-label={`Tên phiên ${session.name}`}
+                    title="Đổi tên phiên rồi bấm Tab hoặc ra ngoài để lưu"
+                    onBlur={(event) =>
+                      void handleRenameBatchSession(
+                        session.id,
+                        event.currentTarget.value,
+                      )
+                    }
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter") {
+                        event.currentTarget.blur();
+                      }
+                    }}
+                    className="min-w-0 flex-1 rounded-lg border border-transparent bg-transparent px-1.5 py-1 text-xs font-medium text-stone-800 transition-colors focus:border-stone-300 focus:bg-white focus:outline-none"
+                  />
+                  <span className="text-[11px] text-stone-500">
+                    {formatSessionUpdatedAt(session.updatedAt)} ·{" "}
+                    {session.imageCount} ảnh
+                  </span>
+                  {isActiveSession && (
+                    <span className="rounded-full bg-stone-900 px-2 py-0.5 text-[10px] font-semibold text-white">
+                      Đang mở
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => void handleOpenBatchSession(session.id)}
+                    disabled={batchBusy}
+                    aria-label={`Mở phiên ${session.name}`}
+                    className="rounded-lg border border-stone-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-stone-800 transition-colors hover:border-stone-400 hover:bg-stone-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-stone-900 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    Mở
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleDeleteBatchSession(session.id)}
+                    disabled={batchBusy}
+                    aria-label={`Xóa phiên ${session.name}`}
+                    className="rounded-lg border border-red-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-red-700 transition-colors hover:bg-red-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-red-700 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    Xóa
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </div>
 
       <div className="space-y-5">
         <div className="grid gap-4 sm:grid-cols-2">
