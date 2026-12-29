@@ -53,6 +53,7 @@ import {
   upsertFolder,
 } from "@/lib/apiSessionRepository";
 import CompositionPanel from "@/components/CompositionPanel";
+import AddressSearch from "@/components/AddressSearch";
 import LegacyMigrationGate from "@/components/LegacyMigrationGate";
 import { MAX_QUEUE_SIZE, type SessionRecord } from "@/types/session";
 import { readXlsxSheets } from "@/lib/xlsxReader";
@@ -2039,6 +2040,9 @@ function BackendOverlayEditor() {
         parseInputDate={parseDateTimeLocalValue}
         downloadName={buildDownloadFilename}
       />
+      <AddressSearch disabled={isBusy} onSelect={({ streetLine, wardName, provinceName }) => {
+        [streetLine, wardName, provinceName].forEach((line, index) => handleAddressChange(index, line));
+      }} />
       <section className="grid gap-6 lg:grid-cols-[minmax(0,1.2fr)_minmax(340px,0.8fr)] lg:items-start">
       <div
         onDragOver={handleDragOver}

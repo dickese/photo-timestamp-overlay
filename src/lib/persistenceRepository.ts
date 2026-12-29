@@ -164,6 +164,9 @@ export class PersistenceRepository {
 
   constructor(db: DatabaseSync) {
     this.db = db;
+    // SQLite's built-in lower()/LIKE only fold ASCII case.
+    db.function("address_fold", { deterministic: true }, (value) =>
+      typeof value === "string" ? value.normalize("NFC").toLowerCase() : "");
   }
 
   // ---- OriginalPhoto ----
@@ -534,6 +537,20 @@ export class PersistenceRepository {
   }): SavedAddress[] {
     const conditions: string[] = [];
     const params: Array<string | number> = [];
+    const search = query?.search?.trim();
+    let projection = "*";
+    let order = "updated_at DESC, id DESC";
+
+    if (search) {
+      const fields = ["street_line", "ward_name", "province_name"].map((field) => `address_fold(${field})`);
+      const exact = fields.map((field) => `${field} = needle.text`).join(" OR ");
+      const matches = fields.map((field) => `(instr(${field}, needle.text) > 0)`).join(" + ");
+      projection = `saved_addresses.*, (${exact}) AS exact_match, (${matches}) AS match_count`;
+      conditions.push(`(match_count > 0 OR instr(address_fold(legacy_region_text), needle.text) > 0
+        OR instr(address_fold(historical_names_json), needle.text) > 0)`);
+      params.push(search);
+      order = "exact_match DESC, match_count DESC, updated_at DESC, id ASC";
+    }
 
     if (query?.provinceCode?.trim()) {
       conditions.push("province_code = ?");
@@ -543,14 +560,6 @@ export class PersistenceRepository {
       conditions.push("ward_code = ?");
       params.push(query.wardCode.trim());
     }
-    if (query?.search?.trim()) {
-      const like = `%${query.search.trim()}%`;
-      conditions.push(
-        "(street_line LIKE ? OR ward_name LIKE ? OR province_name LIKE ? OR legacy_region_text LIKE ? OR historical_names_json LIKE ?)",
-      );
-      params.push(like, like, like, like, like);
-    }
-
     const whereClause =
       conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
     const safeLimit = Math.max(1, Math.min(500, Math.floor(query?.limit ?? 100)));
@@ -559,7 +568,9 @@ export class PersistenceRepository {
     try {
       const rows = this.db
         .prepare(
-          `SELECT * FROM saved_addresses ${whereClause} ORDER BY updated_at DESC, id DESC LIMIT ?`,
+          `SELECT ${projection} FROM saved_addresses
+           ${search ? "CROSS JOIN (SELECT address_fold(?) AS text) AS needle" : ""}
+           ${whereClause} ORDER BY ${order} LIMIT ?`,
         )
         .all(...params) as unknown as AddressRow[];
       return rows.map(mapAddress);
@@ -752,27 +763,26 @@ export class PersistenceRepository {
    * Pass `limit = 3` for the recent-3 view; omit or pass larger limit for view-more.
    */
   compositionsByAddress(addressId: string, limit?: number): Composition[] {
+    return this.readAddressCompositions(addressId, limit === undefined ? -1 : Math.max(1, Math.min(500, Math.floor(limit))));
+  }
+
+  pageCompositionsByAddress(addressId: string, limit: number, cursor?: [string, string]) {
+    const rows = this.readAddressCompositions(addressId, limit + 1, cursor);
+    const items = rows.slice(0, limit);
+    const last = items.at(-1);
+    return { items, nextCursor: rows.length > limit && last ? [last.overlayTimestamp, last.id] : null };
+  }
+
+  private readAddressCompositions(addressId: string, limit: number, cursor?: [string, string]): Composition[] {
     const validAddressId = assertNonEmptyString(addressId, "addressId");
     try {
-      if (limit !== undefined) {
-        const safeLimit = Math.max(1, Math.min(500, Math.floor(limit)));
-        const rows = this.db
-          .prepare(
-            `SELECT * FROM compositions
-             WHERE address_id = ?
-             ORDER BY overlay_timestamp DESC, id DESC
-             LIMIT ?`,
-          )
-          .all(validAddressId, safeLimit) as unknown as CompositionRow[];
-        return rows.map(mapComposition);
-      }
       const rows = this.db
         .prepare(
           `SELECT * FROM compositions
-           WHERE address_id = ?
-           ORDER BY overlay_timestamp DESC, id DESC`,
+           WHERE address_id = ? ${cursor ? "AND (overlay_timestamp, id) < (?, ?)" : ""}
+           ORDER BY overlay_timestamp DESC, id DESC LIMIT ?`,
         )
-        .all(validAddressId) as unknown as CompositionRow[];
+        .all(validAddressId, ...(cursor ?? []), limit) as unknown as CompositionRow[];
       return rows.map(mapComposition);
     } catch (error) {
       throw toPersistenceError(
