@@ -4,7 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useSearchParams } from "next/navigation";
 import { canvasToJpegBlob, canvasToPngBlob, PNG_MIME_TYPE, renderPhotoOverlay } from "@/lib/canvasRenderer";
 import { apiFetch, apiJson, jsonRequest } from "@/lib/clientApi";
-import { loadCompositionWithAddress } from "@/lib/compositionCatalog";
+import { loadCompositionWithAddress, loadLinkedComposition } from "@/lib/compositionCatalog";
 import { createCompositionSaveScheduler, originalPhotoCorrelationKey, type CompositionDraft as Draft } from "@/lib/compositionDraft";
 import { newSessionId } from "@/lib/apiSessionRepository";
 import { PersistenceError } from "@/lib/persistenceErrors";
@@ -36,29 +36,28 @@ function replaceItem<T extends { id: string }>(items: T[], item: T): T[] {
   return [item, ...items.filter(({ id }) => id !== item.id)];
 }
 
-async function list(signal: AbortSignal, initialId: string | null) {
-  const [photos, addresses, compositions, initial] = await Promise.all([
+async function list(signal: AbortSignal) {
+  const [photos, addresses, compositions] = await Promise.all([
     apiJson<{ items: OriginalPhoto[] }>("/api/photos", { signal }),
     apiJson<{ items: SavedAddress[] }>("/api/addresses", { signal }),
     apiJson<{ items: Composition[] }>("/api/compositions", { signal }),
-    initialId ? loadCompositionWithAddress(initialId, signal) : null,
   ]);
-  return {
-    initial,
-    catalog: {
-      photos: photos.items,
-      addresses: initial ? replaceItem(addresses.items, initial.address) : addresses.items,
-      compositions: initial ? replaceItem(compositions.items, initial.composition) : compositions.items,
-    },
-  };
+  return { photos: photos.items, addresses: addresses.items, compositions: compositions.items };
 }
+
+type InitialResult = { id: string; attempt: number } & (
+  | { status: "loaded"; composition: Composition; address: SavedAddress }
+  | { status: "missing" }
+  | { status: "error"; error: string }
+);
 
 export default function CompositionPanel({ decodeImage, formatInputDate, parseInputDate, downloadName }: Props) {
   const initialId = useSearchParams().get("composition");
-  const [catalog, setCatalog] = useState<Awaited<ReturnType<typeof list>>["catalog"]>({ photos: [], addresses: [], compositions: [] });
+  const [catalog, setCatalog] = useState<Awaited<ReturnType<typeof list>>>({ photos: [], addresses: [], compositions: [] });
   const [catalogAttempt, setCatalogAttempt] = useState(0);
-  const [initialPending, setInitialPending] = useState(Boolean(initialId));
   const [listError, setListError] = useState("");
+  const [initialAttempt, setInitialAttempt] = useState(0);
+  const [initialResult, setInitialResult] = useState<InitialResult | null>(null);
   const [compositionId, setCompositionId] = useState("");
   const [selectedComposition, setSelectedComposition] = useState("");
   const [draft, setDraft] = useState<Draft>(emptyDraft);
@@ -77,8 +76,15 @@ export default function CompositionPanel({ decodeImage, formatInputDate, parseIn
   const creation = useRef<{ draft: Draft; id: string } | null>(null);
   const addressCreation = useRef<{ fields: AddressFields; id: string } | null>(null);
 
+  const initial = initialResult?.id === initialId && initialResult.attempt === initialAttempt ? initialResult : null;
+  const initialPending = Boolean(initialId && !initial);
+  // The linked records may be outside the current catalog page, or the list request may fail.
+  const addresses = initial?.status === "loaded" && !catalog.addresses.some(({ id }) => id === initial.address.id)
+    ? [initial.address, ...catalog.addresses] : catalog.addresses;
+  const compositions = initial?.status === "loaded" && !catalog.compositions.some(({ id }) => id === initial.composition.id)
+    ? [initial.composition, ...catalog.compositions] : catalog.compositions;
   const { photoId, addressId, overlayTimestamp } = draft;
-  const address = catalog.addresses.find(({ id }) => id === addressId);
+  const address = addresses.find(({ id }) => id === addressId);
   const completedPhotos = catalog.photos.filter(({ uploadState }) => uploadState === "completed");
   const photoOutsideList = photoId && !completedPhotos.some(({ id }) => id === photoId);
   const dirty = Boolean(compositionId && draft !== saved);
@@ -99,14 +105,30 @@ export default function CompositionPanel({ decodeImage, formatInputDate, parseIn
 
   useEffect(() => {
     const abort = new AbortController();
-    list(abort.signal, initialId).then(({ initial, catalog }) => {
+    list(abort.signal).then((catalog) => {
       if (abort.signal.aborted) return;
       setCatalog(catalog);
-      if (initial) applyComposition(initial.composition);
-    }).catch((error: unknown) => { if (!abort.signal.aborted) setListError(message(error)); })
-      .finally(() => { if (!abort.signal.aborted) setInitialPending(false); });
+    }).catch((error: unknown) => { if (!abort.signal.aborted) setListError(message(error)); });
     return () => abort.abort();
-  }, [applyComposition, catalogAttempt, initialId]);
+  }, [catalogAttempt]);
+
+  useEffect(() => {
+    if (!initialId) return;
+    const abort = new AbortController();
+    const request = { id: initialId, attempt: initialAttempt };
+    loadLinkedComposition(initialId, abort.signal).then((linked) => {
+      if (abort.signal.aborted) return;
+      if (linked) {
+        applyComposition(linked.composition);
+        setInitialResult({ ...request, status: "loaded", ...linked });
+      } else {
+        setInitialResult({ ...request, status: "missing" });
+      }
+    }).catch((error: unknown) => {
+      if (!abort.signal.aborted) setInitialResult({ ...request, status: "error", error: message(error) });
+    });
+    return () => abort.abort();
+  }, [applyComposition, initialAttempt, initialId]);
 
   useEffect(() => {
     if (!photoId) return;
@@ -227,6 +249,12 @@ export default function CompositionPanel({ decodeImage, formatInputDate, parseIn
     return !dirty || window.confirm("Composition còn thay đổi chưa lưu. Bỏ bản nháp này?");
   }
 
+  function dismissLink() {
+    const url = new URL(window.location.href);
+    url.searchParams.delete("composition");
+    window.history.replaceState(null, "", url);
+  }
+
   function openComposition() {
     if (!selectedComposition || !mayLeave()) return;
     void run("Mở composition", async () => {
@@ -264,7 +292,15 @@ export default function CompositionPanel({ decodeImage, formatInputDate, parseIn
       <p className="text-sm text-stone-600">Lưu ảnh gốc và địa chỉ để tái sử dụng. Ảnh có overlay chỉ được tạo khi xem hoặc xuất.</p>
       {initialPending && <p role="status" className="text-sm">Đang mở composition…</p>}
       {listError && <p role="alert" className="text-sm text-red-700">Đọc danh sách: {listError} <button type="button" className={buttonClass} disabled={!!operation || saving}
-        onClick={() => { if (mayLeave()) { setListError(""); setInitialPending(Boolean(initialId)); setCatalogAttempt((value) => value + 1); } }}>Thử lại</button></p>}
+        onClick={() => { setListError(""); setCatalogAttempt((value) => value + 1); }}>Thử lại</button></p>}
+      {(initial?.status === "missing" || initial?.status === "error") && (
+        <p role="alert" className="text-sm text-red-700">
+          {initial.status === "missing" ? "Không tìm thấy composition đã chọn." : `Mở composition: ${initial.error}`} {" "}
+          <button type="button" className={buttonClass} onClick={dismissLink}>Bỏ qua liên kết</button>
+          {initial.status === "error" && <button type="button" className={buttonClass} disabled={!!operation || saving}
+            onClick={() => { if (mayLeave()) setInitialAttempt((value) => value + 1); }}>Thử mở lại</button>}
+        </p>
+      )}
       <div className="grid gap-5 lg:grid-cols-2">
         <fieldset disabled={!!operation || initialPending} className="min-w-0 space-y-4">
           <legend className="sr-only">Thông tin composition</legend>
@@ -272,7 +308,7 @@ export default function CompositionPanel({ decodeImage, formatInputDate, parseIn
             <label className="min-w-48 flex-1 text-sm">Composition đã lưu
               <select className={inputClass} value={selectedComposition} onChange={(event) => setSelectedComposition(event.target.value)}>
                 <option value="">Chọn composition</option>
-                {catalog.compositions.map((item) => <option key={item.id} value={item.id}>{item.overlayTimestamp || "Chưa chọn thời gian"} · {item.id.slice(0, 8)}</option>)}
+                {compositions.map((item) => <option key={item.id} value={item.id}>{item.overlayTimestamp || "Chưa chọn thời gian"} · {item.id.slice(0, 8)}</option>)}
               </select>
             </label>
             <button className={buttonClass} type="button" disabled={saving || !selectedComposition} onClick={openComposition}>Mở</button>
@@ -299,7 +335,7 @@ export default function CompositionPanel({ decodeImage, formatInputDate, parseIn
           <label className="block text-sm">Địa chỉ đã lưu
             <select className={inputClass} value={addressId} onChange={(event) => update({ addressId: event.target.value })}>
               <option value="">Chọn địa chỉ</option>
-              {catalog.addresses.map((item) => <option key={item.id} value={item.id}>{description(item)}</option>)}
+              {addresses.map((item) => <option key={item.id} value={item.id}>{description(item)}</option>)}
             </select>
           </label>
           <details className="rounded-xl bg-stone-50 p-3 text-sm">

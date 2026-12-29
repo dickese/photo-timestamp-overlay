@@ -416,16 +416,131 @@ try {
   const actualPaths = (scope) => scope.getByRole("link", { name: "Chi tiết composition (tab mới)", exact: true })
     .evaluateAll((links) => links.map((link) => link.getAttribute("href")));
 
+  const editor = await context.newPage();
+  const editorPanel = editor.getByRole("region", { name: "Composition", exact: true });
+  const deepLink = (id) => new URL(`/?${new URLSearchParams({ composition: id })}`, base).href;
+  const missingId = "feat005-missing-composition";
+  const detailRequests = [];
+  editor.on("request", (request) => {
+    if (request.method() === "GET" && new URL(request.url()).pathname.startsWith("/api/compositions/")) {
+      detailRequests.push(new URL(request.url()).pathname);
+    }
+  });
+  const editorComposition = editorPanel.getByLabel("Composition đã lưu");
+  const editorPhoto = editorPanel.getByLabel("Ảnh gốc đã lưu");
+  const editorAddress = editorPanel.getByLabel("Địa chỉ đã lưu");
+  async function assertEditorCatalog() {
+    for (const [select, id] of [[editorComposition, source.id], [editorPhoto, source.photoId], [editorAddress, source.addressId]]) {
+      await select.locator(`option[value="${id}"]`).waitFor({ state: "attached" });
+      assert.equal(await select.isEnabled(), true);
+    }
+  }
+  await editor.goto(base.href);
+  await unlockNewTab(editor);
+  await assertEditorCatalog();
+  assert.equal(await editorComposition.inputValue(), "");
+  assert.equal(await editorPanel.getByRole("alert").count(), 0);
+  assert.deepEqual(detailRequests, []);
+  console.log("PASS: editor without ?composition shows all catalogs and does not request a detail.");
+
+  const missingResponse = editor.waitForResponse((response) => new URL(response.url()).pathname === `/api/compositions/${missingId}`);
+  await editor.goto(deepLink(missingId));
+  assert.equal((await missingResponse).status(), 404);
+  const missingAlert = editorPanel.getByRole("alert").filter({ hasText: "Không tìm thấy composition đã chọn" });
+  await missingAlert.waitFor();
+  await assertEditorCatalog();
+  assert.equal(await editorPanel.getByRole("button", { name: "Thử lại", exact: true }).count(), 0);
+  await missingAlert.getByRole("button", { name: "Bỏ qua liên kết", exact: true }).click();
+  await editor.waitForURL((url) => !url.searchParams.has("composition"));
+  await missingAlert.waitFor({ state: "detached" });
+  await editorComposition.selectOption(source.id);
+  await editorPanel.getByRole("button", { name: "Mở", exact: true }).click();
+  await editorPanel.getByText("Đã lưu composition", { exact: true }).waitFor();
+  assert.deepEqual(detailRequests, [`/api/compositions/${missingId}`, sourcePath]);
+  console.log("PASS: missing ?composition returns 404, keeps all catalogs usable, can be dismissed without retrying the bad ID, and allows opening another composition.");
+
+  // Inject one list-only fault: the valid target still opens and the catalog can be retried independently.
+  await editor.route(new URL("/api/addresses", base).href, (route) => route.fulfill({ status: 503,
+    json: { error: { code: "transient_network", message: "Smoke catalog fault" } } }), { times: 1 });
+  await editor.goto(deepLink(source.id));
+  const catalogAlert = editorPanel.getByRole("alert").filter({ hasText: "Đọc danh sách: [transient_network]" });
+  await catalogAlert.waitFor();
+  await editorPanel.getByText("Đã lưu composition", { exact: true }).waitFor();
+  assert.equal(await editorComposition.inputValue(), source.id);
+  assert.equal(await editorAddress.inputValue(), source.addressId);
+  assert.equal(await editorPanel.getByLabel("Thời gian overlay").inputValue(), source.overlayTimestamp.replace(/:00$/, ""));
+  await catalogAlert.getByRole("button", { name: "Thử lại", exact: true }).click();
+  await assertEditorCatalog();
+  assert.equal(await catalogAlert.count(), 0);
+  assert.equal(await editorPhoto.inputValue(), source.photoId);
+  assert.deepEqual(detailRequests, [`/api/compositions/${missingId}`, sourcePath, sourcePath]);
+  console.log("PASS: valid ?composition opens the target despite a transient catalog error; catalog retry restores all options without reloading the target.");
+
+  await editor.route(new URL(addressPath, base).href, (route) => route.fulfill({ status: 404,
+    json: { error: { code: "not_found", message: "Smoke related address fault" } } }), { times: 1 });
+  await editor.goto(deepLink(source.id));
+  await editorPanel.getByRole("alert").filter({ hasText: "Mở composition: [not_found] Smoke related address fault" }).waitFor();
+  await assertEditorCatalog();
+  assert.equal(await missingAlert.count(), 0);
+  console.log("PASS: valid ?composition with a missing related address preserves the specific API error and keeps catalogs usable.");
+
+  await editor.route(new URL(`/api/photos/${source.photoId}/content`, base).href, (route) => route.fulfill({ status: 404,
+    json: { error: { code: "remote_file_missing", message: "Smoke related photo fault" } } }), { times: 1 });
+  await editor.goto(deepLink(source.id));
+  await editorPanel.getByText("Đã lưu composition", { exact: true }).waitFor();
+  const photoAlert = editorPanel.getByRole("alert").filter({ hasText: "Tải ảnh gốc: [remote_file_missing] Smoke related photo fault" });
+  await photoAlert.getByRole("button", { name: "Thử tải lại ảnh", exact: true }).click();
+  await editorPanel.getByLabel("Xem trước composition", { exact: true }).waitFor();
+  await editor.close();
+  console.log("PASS: valid ?composition with unavailable original bytes preserves the photo error code and supports preview retry.");
+
   const search = page.getByRole("region", { name: "Tìm địa chỉ đã lưu", exact: true });
   const queueTime = page.locator("#overlay-timestamp");
+  // Observe actual draw calls in the queue editor (which has no settings inputs).
+  // Compare the four slots' position, alignment, font and color without comparing their text.
+  const queuePreview = page.getByLabel("Ảnh xem trước với lớp thời gian và địa chỉ", { exact: true });
+  await page.evaluate(() => {
+    const { fillText } = CanvasRenderingContext2D.prototype;
+    window.smokeOverlayDraws = [];
+    window.restoreSmokeOverlayDraws = () => {
+      CanvasRenderingContext2D.prototype.fillText = fillText;
+      delete window.smokeOverlayDraws;
+      delete window.restoreSmokeOverlayDraws;
+    };
+    CanvasRenderingContext2D.prototype.fillText = function (text, x, y, ...rest) {
+      if (this.canvas.getAttribute("aria-label") === "Ảnh xem trước với lớp thời gian và địa chỉ") {
+        window.smokeOverlayDraws.push({ text, x, y, font: this.font, color: this.fillStyle,
+          align: this.textAlign, baseline: this.textBaseline });
+      }
+      return fillText.call(this, text, x, y, ...rest);
+    };
+  });
+  await page.getByRole("button", { name: "Mở phiên Legacy smoke after retry", exact: true }).click();
+  await queuePreview.waitFor();
+  const overlayDraws = async (lines) => {
+    const frame = await page.waitForFunction((expected) => {
+      const draws = window.smokeOverlayDraws.slice(-4);
+      return draws.length === 4 && expected.every((line, i) => draws[i + 1].text === line) && draws;
+    }, lines);
+    return frame.jsonValue();
+  };
+  const drawBefore = await overlayDraws(["10 A", "B", "C"]);
   const queueTimeBefore = await queueTime.inputValue();
   await search.getByRole("searchbox", { name: "Từ khóa địa chỉ", exact: true }).fill("PHƯỜNG B");
   await search.getByRole("button", { name: "Tìm địa chỉ", exact: true }).click();
+  const { address: addressBeforeSelection } = await json(addressPath);
   await search.getByRole("button", { name: [address.streetLine, address.wardName, address.provinceName].join(" · "), exact: true }).click();
   await search.getByRole("region", { name: "Address information", exact: true }).waitFor();
   const fields = await page.locator("textarea[id^=overlay-address-]").evaluateAll((elements) => elements.map((input) => input.value));
   assert.deepEqual(fields, [address.streetLine, address.wardName, address.provinceName]);
   assert.equal(await queueTime.inputValue(), queueTimeBefore);
+  const drawAfter = await overlayDraws(fields);
+  await page.evaluate(() => window.restoreSmokeOverlayDraws());
+  assert.equal(drawAfter[0].text, drawBefore[0].text);
+  const settings = (draws) => draws.map(({ x, y, font, color, align, baseline }) => ({ x, y, font, color, align, baseline }));
+  assert.deepEqual(settings(drawAfter), settings(drawBefore), "Selecting an address must preserve the editor's four-line template/settings");
+  assert.deepEqual((await json(addressPath)).address, addressBeforeSelection, "Selecting an address must not mutate SavedAddress");
+  console.log("PASS: TASK-015 AC-002 copies exactly three lines; editor timestamp, rendered template/settings and SavedAddress API record are unchanged at selection.");
   const recent = search.getByRole("region", { name: "Recent compositions", exact: true });
   const recentLinks = recent.getByRole("link", { name: "Chi tiết composition (tab mới)", exact: true });
   await recentLinks.last().waitFor();

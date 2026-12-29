@@ -6,10 +6,28 @@ export const addressApiPath = (id: string) => `/api/addresses/${encodeURICompone
 export const addressCompositionsPath = (id: string) => `/addresses/${encodeURIComponent(id)}/compositions`;
 export const compositionDetailPath = (id: string) => `/compositions/${encodeURIComponent(id)}`;
 
-export async function loadCompositionWithAddress(id: string, signal?: AbortSignal) {
-  const { composition } = await apiJson<{ composition: Composition }>(`/api${compositionDetailPath(id)}`, { signal });
+function loadComposition(id: string, signal?: AbortSignal) {
+  return apiJson<{ composition: Composition }>(`/api${compositionDetailPath(id)}`, { signal });
+}
+
+async function withAddress(composition: Composition, signal?: AbortSignal) {
   const { address } = await apiJson<{ address: SavedAddress }>(addressApiPath(composition.addressId), { signal });
   return { composition, address };
+}
+
+export async function loadCompositionWithAddress(id: string, signal?: AbortSignal) {
+  const { composition } = await loadComposition(id, signal);
+  return withAddress(composition, signal);
+}
+
+export async function loadLinkedComposition(id: string | null, signal?: AbortSignal) {
+  if (!id) return null;
+  const result = await loadComposition(id, signal).catch((error: unknown) => {
+    if (error instanceof PersistenceError && error.code === "not_found") return null;
+    throw error;
+  });
+  // A missing related address isn't a missing composition link.
+  return result ? withAddress(result.composition, signal) : null;
 }
 
 export function reuseComposition(sourceId: string, id: string) {
