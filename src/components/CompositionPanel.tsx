@@ -1,8 +1,10 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { useSearchParams } from "next/navigation";
 import { canvasToJpegBlob, canvasToPngBlob, PNG_MIME_TYPE, renderPhotoOverlay } from "@/lib/canvasRenderer";
 import { apiFetch, apiJson, jsonRequest } from "@/lib/clientApi";
+import { loadCompositionWithAddress } from "@/lib/compositionCatalog";
 import { createCompositionSaveScheduler, originalPhotoCorrelationKey, type CompositionDraft as Draft } from "@/lib/compositionDraft";
 import { newSessionId } from "@/lib/apiSessionRepository";
 import { PersistenceError } from "@/lib/persistenceErrors";
@@ -21,8 +23,6 @@ const emptyAddress = { streetLine: "", wardName: "", provinceName: "" };
 const emptyDraft: Draft = { photoId: "", addressId: "", overlayTimestamp: "", overlayConfig: DEFAULT_OVERLAY_CONFIG };
 const inputClass = "block w-full rounded-lg border border-stone-300 bg-white p-2 text-sm text-stone-900";
 const buttonClass = "rounded-lg border border-stone-300 bg-white px-3 py-2 text-sm font-medium hover:bg-stone-100 disabled:opacity-50";
-const compositionPath = (id: string) => `/api/compositions/${encodeURIComponent(id)}`;
-const addressPath = (id: string) => `/api/addresses/${encodeURIComponent(id)}`;
 
 function message(error: unknown): string {
   return error instanceof PersistenceError ? `[${error.code}] ${error.message}` : error instanceof Error ? error.message : "Thao tác thất bại.";
@@ -36,17 +36,28 @@ function replaceItem<T extends { id: string }>(items: T[], item: T): T[] {
   return [item, ...items.filter(({ id }) => id !== item.id)];
 }
 
-async function list(signal?: AbortSignal) {
-  const [photos, addresses, compositions] = await Promise.all([
+async function list(signal: AbortSignal, initialId: string | null) {
+  const [photos, addresses, compositions, initial] = await Promise.all([
     apiJson<{ items: OriginalPhoto[] }>("/api/photos", { signal }),
     apiJson<{ items: SavedAddress[] }>("/api/addresses", { signal }),
     apiJson<{ items: Composition[] }>("/api/compositions", { signal }),
+    initialId ? loadCompositionWithAddress(initialId, signal) : null,
   ]);
-  return { photos: photos.items, addresses: addresses.items, compositions: compositions.items };
+  return {
+    initial,
+    catalog: {
+      photos: photos.items,
+      addresses: initial ? replaceItem(addresses.items, initial.address) : addresses.items,
+      compositions: initial ? replaceItem(compositions.items, initial.composition) : compositions.items,
+    },
+  };
 }
 
 export default function CompositionPanel({ decodeImage, formatInputDate, parseInputDate, downloadName }: Props) {
-  const [catalog, setCatalog] = useState<Awaited<ReturnType<typeof list>>>({ photos: [], addresses: [], compositions: [] });
+  const initialId = useSearchParams().get("composition");
+  const [catalog, setCatalog] = useState<Awaited<ReturnType<typeof list>>["catalog"]>({ photos: [], addresses: [], compositions: [] });
+  const [catalogAttempt, setCatalogAttempt] = useState(0);
+  const [initialPending, setInitialPending] = useState(Boolean(initialId));
   const [listError, setListError] = useState("");
   const [compositionId, setCompositionId] = useState("");
   const [selectedComposition, setSelectedComposition] = useState("");
@@ -68,19 +79,34 @@ export default function CompositionPanel({ decodeImage, formatInputDate, parseIn
 
   const { photoId, addressId, overlayTimestamp } = draft;
   const address = catalog.addresses.find(({ id }) => id === addressId);
+  const completedPhotos = catalog.photos.filter(({ uploadState }) => uploadState === "completed");
+  const photoOutsideList = photoId && !completedPhotos.some(({ id }) => id === photoId);
   const dirty = Boolean(compositionId && draft !== saved);
   const validDate = Boolean(parseInputDate(overlayTimestamp));
   const validDraft = Boolean(photoId && addressId && validDate);
   const visiblePreview = preview?.photoId === photoId && preview.attempt === previewAttempt ? preview : null;
   const image = visiblePreview?.image;
 
+  const applyComposition = useCallback((composition: Composition) => {
+    const next: Draft = { photoId: composition.photoId, addressId: composition.addressId, overlayConfig: composition.overlayConfig,
+      overlayTimestamp: composition.overlayTimestamp };
+    setDraft(next);
+    setSaved(next);
+    setFailed(null);
+    setCompositionId(composition.id);
+    setSelectedComposition(composition.id);
+  }, []);
+
   useEffect(() => {
     const abort = new AbortController();
-    list(abort.signal).then((items) => {
-      if (!abort.signal.aborted) setCatalog(items);
-    }).catch((error: unknown) => { if (!abort.signal.aborted) setListError(message(error)); });
+    list(abort.signal, initialId).then(({ initial, catalog }) => {
+      if (abort.signal.aborted) return;
+      setCatalog(catalog);
+      if (initial) applyComposition(initial.composition);
+    }).catch((error: unknown) => { if (!abort.signal.aborted) setListError(message(error)); })
+      .finally(() => { if (!abort.signal.aborted) setInitialPending(false); });
     return () => abort.abort();
-  }, []);
+  }, [applyComposition, catalogAttempt, initialId]);
 
   useEffect(() => {
     if (!photoId) return;
@@ -187,16 +213,6 @@ export default function CompositionPanel({ decodeImage, formatInputDate, parseIn
     });
   }
 
-  function applyComposition(composition: Composition) {
-    const next: Draft = { photoId: composition.photoId, addressId: composition.addressId, overlayConfig: composition.overlayConfig,
-      overlayTimestamp: composition.overlayTimestamp };
-    setDraft(next);
-    setSaved(next);
-    setFailed(null);
-    setCompositionId(composition.id);
-    setSelectedComposition(composition.id);
-  }
-
   function createComposition() {
     void run("Tạo composition", async () => {
       if (creation.current?.draft !== draft) creation.current = { draft, id: newSessionId() };
@@ -214,8 +230,7 @@ export default function CompositionPanel({ decodeImage, formatInputDate, parseIn
   function openComposition() {
     if (!selectedComposition || !mayLeave()) return;
     void run("Mở composition", async () => {
-      const { composition } = await apiJson<{ composition: Composition }>(compositionPath(selectedComposition));
-      const { address: loaded } = await apiJson<{ address: SavedAddress }>(addressPath(composition.addressId));
+      const { composition, address: loaded } = await loadCompositionWithAddress(selectedComposition);
       setCatalog((previous) => ({ ...previous, addresses: replaceItem(previous.addresses, loaded) }));
       applyComposition(composition);
     });
@@ -247,16 +262,17 @@ export default function CompositionPanel({ decodeImage, formatInputDate, parseIn
     <section aria-labelledby="composition-heading" className="space-y-4 rounded-3xl border border-stone-200 bg-white p-5 sm:p-6">
       <h2 id="composition-heading" className="text-lg font-semibold">Composition</h2>
       <p className="text-sm text-stone-600">Lưu ảnh gốc và địa chỉ để tái sử dụng. Ảnh có overlay chỉ được tạo khi xem hoặc xuất.</p>
-      {listError && <p role="alert" className="text-sm text-red-700">Đọc danh sách: {listError} <button type="button" className={buttonClass} disabled={!!operation}
-        onClick={() => void run("Đọc danh sách", async () => { setCatalog(await list()); setListError(""); })}>Thử lại</button></p>}
+      {initialPending && <p role="status" className="text-sm">Đang mở composition…</p>}
+      {listError && <p role="alert" className="text-sm text-red-700">Đọc danh sách: {listError} <button type="button" className={buttonClass} disabled={!!operation || saving}
+        onClick={() => { if (mayLeave()) { setListError(""); setInitialPending(Boolean(initialId)); setCatalogAttempt((value) => value + 1); } }}>Thử lại</button></p>}
       <div className="grid gap-5 lg:grid-cols-2">
-        <fieldset disabled={!!operation} className="min-w-0 space-y-4">
+        <fieldset disabled={!!operation || initialPending} className="min-w-0 space-y-4">
           <legend className="sr-only">Thông tin composition</legend>
           <div className="flex flex-wrap items-end gap-2">
             <label className="min-w-48 flex-1 text-sm">Composition đã lưu
               <select className={inputClass} value={selectedComposition} onChange={(event) => setSelectedComposition(event.target.value)}>
                 <option value="">Chọn composition</option>
-                {catalog.compositions.map((item) => <option key={item.id} value={item.id}>{item.overlayTimestamp} · {item.id.slice(0, 8)}</option>)}
+                {catalog.compositions.map((item) => <option key={item.id} value={item.id}>{item.overlayTimestamp || "Chưa chọn thời gian"} · {item.id.slice(0, 8)}</option>)}
               </select>
             </label>
             <button className={buttonClass} type="button" disabled={saving || !selectedComposition} onClick={openComposition}>Mở</button>
@@ -267,10 +283,10 @@ export default function CompositionPanel({ decodeImage, formatInputDate, parseIn
           </div>
           <label className="block text-sm">Ảnh gốc đã lưu
             <select className={inputClass} value={photoId} onChange={(event) => update({ photoId: event.target.value })}>
-              <option value={photoId && !catalog.photos.some(({ id }) => id === photoId) ? photoId : ""}>
-                {photoId && !catalog.photos.some(({ id }) => id === photoId) ? `Ảnh hiện tại · ${photoId.slice(0, 8)}` : "Chọn ảnh"}
+              <option value={photoOutsideList ? photoId : ""}>
+                {photoOutsideList ? `Ảnh hiện tại · ${photoId.slice(0, 8)}` : "Chọn ảnh"}
               </option>
-              {catalog.photos.filter((item) => item.uploadState === "completed").map((item) =>
+              {completedPhotos.map((item) =>
                 <option key={item.id} value={item.id}>{new Date(item.createdAt).toLocaleString("vi-VN")} · {item.id.slice(0, 8)}</option>)}
             </select>
           </label>

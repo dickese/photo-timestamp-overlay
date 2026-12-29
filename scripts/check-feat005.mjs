@@ -66,6 +66,30 @@ async function json(path) {
   return response.json();
 }
 
+async function writeJson(path, method, data) {
+  const response = await context.request.fetch(new URL(path, base).href, { method, data, headers: auth, maxRedirects: 0 });
+  assert.ok(response.ok(), `${path}: HTTP ${response.status()} ${await response.text()}`);
+  return response.json();
+}
+
+async function unlockNewTab(tab) {
+  tab.on("pageerror", (error) => errors.push(error.message));
+  if (token) {
+    const input = tab.locator("#owner-access-token");
+    await input.fill(token);
+    await input.press("Enter");
+  }
+}
+
+async function assertOriginalPreview(tab, image, expected) {
+  await image.scrollIntoViewIfNeeded();
+  await image.waitFor();
+  const src = await image.getAttribute("src");
+  assert.ok(src?.startsWith("blob:"), "Original preview must not point directly at a protected API");
+  const bytes = await tab.evaluate(async (url) => Array.from(new Uint8Array(await (await fetch(url)).arrayBuffer())), src);
+  assert.deepEqual(Buffer.from(bytes), expected, "The rendered preview must use the unchanged original bytes");
+}
+
 async function waitSession(kind, count = 1) {
   const response = await page.waitForResponse((event) => event.ok() && event.request().method() === "PATCH" &&
     new URL(event.url()).pathname.startsWith("/api/sessions/") && event.request().postDataJSON()?.imageCount === count);
@@ -77,6 +101,17 @@ async function waitSession(kind, count = 1) {
 
 try {
   const proof = createHash("sha256").update(dbPath).digest("hex");
+  if (token) {
+    const denied = await get("/api/config", { "X-Photo-Overlay-Smoke-Target": proof });
+    assert.equal(denied.status(), 401);
+    assert.equal((await denied.json()).error.code, "auth_required");
+    await assertFreshDb();
+  }
+  const wrongTarget = createHash("sha256").update(`${dbPath}-not-the-server-db`).digest("hex");
+  const mismatch = await get("/api/config", { ...auth, "X-Photo-Overlay-Smoke-Target": wrongTarget });
+  assert.ok(mismatch.ok());
+  assert.notEqual((await mismatch.json()).smokeTargetConfirmed, true);
+  await assertFreshDb();
   const preflight = await get("/api/config", { ...auth, "X-Photo-Overlay-Smoke-Target": proof });
   assert.ok(preflight.ok(), `Smoke preflight failed: HTTP ${preflight.status()}`);
   const config = await preflight.json();
@@ -360,8 +395,107 @@ try {
   assert.equal(await page.evaluate(async () => (await indexedDB.databases()).some((db) => db.name === "photo-overlay-sessions")), false);
   assert.equal((await json("/api/sessions/legacy-smoke")).session.name, "Legacy smoke after retry");
   assert.equal((await json("/api/sessions/legacy-smoke/edits")).items[0].timestampValue, "2026-12-20T09:00:00");
+
+  const sourcePath = `/api/compositions/${initial.id}`;
+  const { composition: standardSource } = await json(sourcePath);
+  const { composition: source } = await writeJson(sourcePath, "PATCH", {
+    overlayConfig: { ...standardSource.overlayConfig, rightMargin: standardSource.overlayConfig.rightMargin + 12 },
+  });
+  const addressPath = `/api/addresses/${source.addressId}`;
+  const { address } = await json(addressPath);
+  const seeded = [source];
+  for (const [index, day] of [11, 15, 18, 19, 19, 21, 22].entries()) {
+    const { composition } = await writeJson("/api/compositions", "POST", {
+      id: `feat005-browser-page-${index}`, photoId: source.photoId, addressId: address.id,
+      overlayTimestamp: `2026-12-${day}T06:00:00`,
+    });
+    seeded.push(composition);
+  }
+  const expectedPaths = seeded.sort((a, b) => (b.overlayTimestamp.localeCompare(a.overlayTimestamp) || b.id.localeCompare(a.id)))
+    .map(({ id }) => `/compositions/${id}`);
+  const actualPaths = (scope) => scope.getByRole("link", { name: "Chi tiết composition (tab mới)", exact: true })
+    .evaluateAll((links) => links.map((link) => link.getAttribute("href")));
+
+  const search = page.getByRole("region", { name: "Tìm địa chỉ đã lưu", exact: true });
+  const queueTime = page.locator("#overlay-timestamp");
+  const queueTimeBefore = await queueTime.inputValue();
+  await search.getByRole("searchbox", { name: "Từ khóa địa chỉ", exact: true }).fill("PHƯỜNG B");
+  await search.getByRole("button", { name: "Tìm địa chỉ", exact: true }).click();
+  await search.getByRole("button", { name: [address.streetLine, address.wardName, address.provinceName].join(" · "), exact: true }).click();
+  await search.getByRole("region", { name: "Address information", exact: true }).waitFor();
+  const fields = await page.locator("textarea[id^=overlay-address-]").evaluateAll((elements) => elements.map((input) => input.value));
+  assert.deepEqual(fields, [address.streetLine, address.wardName, address.provinceName]);
+  assert.equal(await queueTime.inputValue(), queueTimeBefore);
+  const recent = search.getByRole("region", { name: "Recent compositions", exact: true });
+  const recentLinks = recent.getByRole("link", { name: "Chi tiết composition (tab mới)", exact: true });
+  await recentLinks.last().waitFor();
+  assert.deepEqual(await actualPaths(recent), expectedPaths.slice(0, 3));
+  assert.equal(await recentLinks.first().getAttribute("target"), "_blank");
+  await recent.getByRole("listitem").first().scrollIntoViewIfNeeded();
+  await assertOriginalPreview(page, recent.getByRole("img", { name: "Ảnh gốc không overlay" }).first(), png);
+
+  const viewMore = recent.getByRole("link", { name: "View more (tab mới)", exact: true });
+  assert.equal(await viewMore.getAttribute("target"), "_blank");
+  const [allPage] = await Promise.all([context.waitForEvent("page"), viewMore.click()]);
+  await unlockNewTab(allPage);
+  const detailLink = allPage.locator(`a[href='/compositions/${source.id}']`);
+  await detailLink.waitFor();
+  assert.deepEqual(await actualPaths(allPage), expectedPaths.slice(0, 6));
+  assert.equal(await detailLink.getAttribute("target"), "_blank");
+  assert.equal(await detailLink.getAttribute("rel"), "noopener");
+  await allPage.getByRole("listitem").first().scrollIntoViewIfNeeded();
+  await assertOriginalPreview(allPage, allPage.getByRole("img", { name: "Ảnh gốc không overlay" }).first(), png);
+  const [detail] = await Promise.all([context.waitForEvent("page"), detailLink.click()]);
+  await unlockNewTab(detail);
+  const reuse = detail.getByRole("button", { name: "Tạo composition mới từ ảnh và địa chỉ này", exact: true });
+  await reuse.waitFor();
+  assert.equal(new URL(detail.url()).pathname, `/compositions/${source.id}`);
+  assert.equal(await detail.evaluate(() => window.opener === null), true);
+  assert.equal(await detail.getByLabel("Thời gian overlay", { exact: true }).textContent(), source.overlayTimestamp);
+  assert.deepEqual(JSON.parse(await detail.locator("pre").textContent()), source.overlayConfig);
+  assert.equal(await detail.getByRole("link", { name: "Quay lại danh sách composition theo địa chỉ" }).getAttribute("href"), new URL(allPage.url()).pathname);
+  await assertOriginalPreview(detail, detail.getByRole("img", { name: "Ảnh gốc không overlay" }), png);
+
+  await allPage.getByRole("button", { name: "Trang tiếp" }).click();
+  await allPage.getByRole("link", { name: "Chi tiết composition (tab mới)" }).last().waitFor();
+  assert.deepEqual(await actualPaths(allPage), expectedPaths.slice(6));
+  assert.equal(await allPage.getByRole("button", { name: "Trang tiếp" }).isDisabled(), true);
+  const driveFilesBefore = db.prepare("SELECT id, drive_file_id FROM original_photos ORDER BY id").all();
+  const uploads = [];
+  detail.on("request", (request) => {
+    if (request.method() === "POST" && new URL(request.url()).pathname === "/api/photos") uploads.push(request.url());
+  });
+  const creation = detail.waitForResponse((response) => response.request().method() === "POST" && response.url().endsWith("/api/compositions"));
+  await reuse.click();
+  const created = await creation;
+  assert.equal(created.status(), 201);
+  const { composition: reused } = await created.json();
+  assert.notEqual(reused.id, source.id);
+  assert.equal(reused.photoId, source.photoId);
+  assert.equal(reused.addressId, source.addressId);
+  assert.equal(reused.overlayTimestamp, "");
+  assert.deepEqual(reused.overlayConfig, standardSource.overlayConfig);
+  assert.deepEqual((await json(sourcePath)).composition, source);
+  assert.deepEqual((await json(addressPath)).address, address);
+  assert.deepEqual(db.prepare("SELECT id, drive_file_id FROM original_photos ORDER BY id").all(), driveFilesBefore);
+  assert.deepEqual(uploads, []);
+  await detail.waitForURL((url) => url.pathname === "/" && url.searchParams.get("composition") === reused.id);
+  const reusedPanel = detail.getByRole("region", { name: "Composition", exact: true });
+  await reusedPanel.getByText("Đã lưu composition", { exact: true }).waitFor();
+  assert.equal(await reusedPanel.getByLabel("Ảnh gốc đã lưu").inputValue(), source.photoId);
+  assert.equal(await reusedPanel.getByLabel("Địa chỉ đã lưu").inputValue(), source.addressId);
+  assert.equal(await reusedPanel.getByLabel("Thời gian overlay").inputValue(), "");
+  const reusedTimestamp = "2026-12-28T07:45:15";
+  const editedReuse = detail.waitForResponse((response) => response.ok() && response.request().method() === "PATCH" && response.url().endsWith(`/api/compositions/${reused.id}`));
+  await reusedPanel.getByLabel("Thời gian overlay").fill(reusedTimestamp);
+  assert.equal((await (await editedReuse).json()).composition.overlayTimestamp, reusedTimestamp);
+  assert.deepEqual((await json(sourcePath)).composition, source);
+  await detail.goto(new URL("/compositions/feat005-missing-composition", base).href);
+  await detail.getByRole("alert").filter({ hasText: "[not_found]" }).waitFor();
+  await allPage.close();
+  await detail.close();
   assert.deepEqual(errors, []);
-  console.log(`PASS: confirmed fake Drive + disposable SQLite before writes; composition upload/reselect, address, preview/PATCH, download/copy, SQLite failure/retry, reopen; queue cap 20, removal during save/reopen, queue/batch upload recovery; migration backend failure, changed source, target deletion rejects finalize and preserves IndexedDB, retry + cutover; auth ${token ? "verified" : "disabled"}.`);
+  console.log(`PASS: guarded fake Drive + disposable SQLite preflight; composition upload/reselect, preview/PATCH, download/copy, SQLite failure/retry; queue cap 20, removal during save/reopen, queue/batch recovery; migration failure, changed source, target deletion rejects finalize, retry + cutover; address keyword/apply, recent-3, paginated view-more, authenticated unmodified previews, new-tab details, reuse with defaults/source unchanged/no upload and preselected editor; auth ${token ? "verified" : "disabled"}.`);
 } catch (error) {
   const details = error instanceof Error ? error.stack ?? error.message : String(error);
   console.error(token ? details.replaceAll(token, "[redacted]") : details);

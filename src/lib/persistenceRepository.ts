@@ -650,11 +650,11 @@ export class PersistenceRepository {
 
   // ---- Composition ----
 
-  createComposition(input: CreateCompositionInput): Composition {
+  createComposition(input: CreateCompositionInput, { blankTimestamp = false } = {}): Composition {
     const id = input.id?.trim() || randomUUID();
     const photoId = assertNonEmptyString(input.photoId, "photoId");
     const addressId = assertNonEmptyString(input.addressId, "addressId");
-    const overlayTimestamp = assertNonEmptyString(
+    const overlayTimestamp = blankTimestamp ? "" : assertNonEmptyString(
       input.overlayTimestamp,
       "overlayTimestamp",
     );
