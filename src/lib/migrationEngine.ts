@@ -69,6 +69,17 @@ function pairKey(first: string, second: string | number): string {
   return JSON.stringify([first, second]);
 }
 
+function backendChildLookup(db: DatabaseSync) {
+  const marked = db.prepare("SELECT 1 FROM session_backend_children WHERE session_id = ? AND kind = ? AND child_id = ?");
+  return (sessionId: string, kind: "folder" | "edit", id: string | number) => Boolean(marked.get(sessionId, kind, String(id)));
+}
+
+function backendFolderDependency(db: DatabaseSync) {
+  return db.prepare(`SELECT 1 FROM edits e JOIN session_backend_children b
+    ON b.session_id = e.session_id AND b.kind = 'edit' AND b.child_id = e.asset_id
+    WHERE e.session_id = ? AND e.folder_number = ? LIMIT 1`);
+}
+
 function stringArray(value: unknown): string[] {
   return Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === "string") : [];
 }
@@ -263,7 +274,8 @@ export async function migrateSnapshotToSqliteAndDrive(
   if (!locked) {
     withTransaction(db, () => {
       const snapshotSessionIds = new Set<string>();
-      const sessionRow = db.prepare("SELECT * FROM sessions WHERE id = ?");
+      const sessionRow = db.prepare("SELECT *, COALESCE(pre_edit_updated_at, updated_at) AS metadata_updated_at FROM sessions WHERE id = ?");
+      const backendChild = backendChildLookup(db);
       const insertSession = db.prepare(`
         INSERT INTO sessions (
           id, name, kind, created_at, updated_at, image_count,
@@ -273,13 +285,17 @@ export async function migrateSnapshotToSqliteAndDrive(
       `);
       const updateSession = db.prepare(`
         UPDATE sessions
-        SET name = ?, kind = ?, created_at = ?, updated_at = ?, image_count = ?,
+        SET name = ?, kind = ?, created_at = ?,
+            updated_at = CASE WHEN pre_edit_updated_at IS NULL THEN ? ELSE updated_at END,
+            pre_edit_updated_at = CASE WHEN pre_edit_updated_at IS NULL THEN NULL ELSE ? END, image_count = ?,
             settings_json = ?, excel_info_json = ?, excel_asset_id = ?
         WHERE id = ?
       `);
       const recoveredSessions = new Set<string>();
-      const nativeEdit = db.prepare(`SELECT 1 FROM edits e JOIN asset_mappings a ON a.asset_id = e.asset_id
-        WHERE e.session_id = ? AND a.correlation_key <> ('idb-asset:' || e.asset_id) LIMIT 1`);
+      const unmarkedNativeEdit = db.prepare(`SELECT 1 FROM edits e JOIN asset_mappings a ON a.asset_id = e.asset_id
+        WHERE e.session_id = ? AND a.correlation_key <> ('idb-asset:' || e.asset_id)
+          AND NOT EXISTS (SELECT 1 FROM session_backend_children b WHERE b.session_id = e.session_id
+            AND b.kind = 'edit' AND b.child_id = e.asset_id) LIMIT 1`);
       const nativeExcel = db.prepare("SELECT 1 FROM asset_mappings WHERE asset_id = ? AND correlation_key <> ?");
 
       for (const s of snapshot.sessions) {
@@ -293,7 +309,7 @@ export async function migrateSnapshotToSqliteAndDrive(
               name: string;
               kind: string;
               created_at: string;
-              updated_at: string;
+              metadata_updated_at: string;
               image_count: number;
               settings_json: string | null;
               excel_info_json: string | null;
@@ -303,10 +319,11 @@ export async function migrateSnapshotToSqliteAndDrive(
         // 504cbdb did not record ownership. An old import preserved BOTH the
         // source ID and its immutable creation identity; native creation assigns
         // these server-side. Do not claim sessions with evidence of newer
-        // backend writes or that are already linked to native assets.
+        // parent metadata writes or unexplained links to native assets. Known
+        // backend child writes are handled separately at child granularity.
         if (existing && !owned.sessions.has(s.id) && existing.created_at === s.createdAt && existing.kind === s.kind &&
-            Date.parse(existing.updated_at) <= Date.parse(s.updatedAt) &&
-            !nativeEdit.get(s.id) && (!existing.excel_asset_id || !nativeExcel.get(
+            Date.parse(existing.metadata_updated_at) <= Date.parse(s.updatedAt) &&
+            !unmarkedNativeEdit.get(s.id) && (!existing.excel_asset_id || !nativeExcel.get(
               existing.excel_asset_id, migrationCorrelationKeyForAsset(existing.excel_asset_id)))) {
           recoveredSessions.add(s.id);
           owned.sessions.add(s.id);
@@ -334,7 +351,7 @@ export async function migrateSnapshotToSqliteAndDrive(
             existing.name !== s.name ||
             existing.kind !== s.kind ||
             existing.created_at !== s.createdAt ||
-            existing.updated_at !== s.updatedAt ||
+            existing.metadata_updated_at !== s.updatedAt ||
             Number(existing.image_count) !== s.imageCount ||
             existing.settings_json !== settingsJson ||
             existing.excel_info_json !== excelInfoJson ||
@@ -345,6 +362,7 @@ export async function migrateSnapshotToSqliteAndDrive(
               s.kind,
               s.createdAt,
               s.updatedAt,
+              s.updatedAt,
               s.imageCount,
               settingsJson,
               excelInfoJson,
@@ -354,6 +372,17 @@ export async function migrateSnapshotToSqliteAndDrive(
           }
         }
         // Existing row not owned by this migration: unrelated/active backend data, leave untouched.
+      }
+
+      // Recover all v1 child keys, not just the intersection with the new
+      // snapshot. Untouched obsolete rows must be eligible for removal too.
+      for (const id of recoveredSessions) {
+        for (const { folder_number } of db.prepare("SELECT folder_number FROM folders WHERE session_id = ?").all(id)) {
+          owned.folders.add(pairKey(id, Number(folder_number)));
+        }
+        for (const { asset_id } of db.prepare("SELECT asset_id FROM edits WHERE session_id = ?").all(id)) {
+          owned.edits.add(pairKey(id, String(asset_id)));
+        }
       }
 
       const folderRow = db.prepare("SELECT * FROM folders WHERE session_id = ? AND folder_number = ?");
@@ -367,10 +396,11 @@ export async function migrateSnapshotToSqliteAndDrive(
         WHERE session_id = ? AND folder_number = ?
       `);
       const snapshotFolderKeys = new Set<string>();
+      const retainedFolder = backendFolderDependency(db);
       for (const f of snapshot.folders) {
         const key = pairKey(f.sessionId, f.folderNumber);
         snapshotFolderKeys.add(key);
-        if (!owned.sessions.has(f.sessionId)) continue;
+        if (!owned.sessions.has(f.sessionId) || backendChild(f.sessionId, "folder", f.folderNumber)) continue;
         const addressJson = JSON.stringify(f.addressLines);
         const missing = f.missingAddress ? 1 : 0;
         const existing = folderRow.get(f.sessionId, f.folderNumber) as
@@ -380,8 +410,7 @@ export async function migrateSnapshotToSqliteAndDrive(
           insertFolder.run(f.sessionId, f.folderNumber, f.label, addressJson, missing);
           owned.folders.add(key);
           summary.foldersImported++;
-        } else if (owned.folders.has(key) || recoveredSessions.has(f.sessionId)) {
-          owned.folders.add(key);
+        } else if (owned.folders.has(key)) {
           if (
             existing.label !== f.label ||
             existing.address_lines_json !== addressJson ||
@@ -393,8 +422,12 @@ export async function migrateSnapshotToSqliteAndDrive(
         // Existing row not owned by this migration: leave untouched.
       }
       for (const key of [...owned.folders]) {
-        if (snapshotFolderKeys.has(key)) continue;
         const [sessionId, folderNumber] = JSON.parse(key) as [string, number];
+        if (backendChild(sessionId, "folder", folderNumber)) {
+          owned.folders.delete(key);
+          continue;
+        }
+        if (snapshotFolderKeys.has(key) || retainedFolder.get(sessionId, folderNumber)) continue;
         db.prepare("DELETE FROM folders WHERE session_id = ? AND folder_number = ?").run(sessionId, folderNumber);
         owned.folders.delete(key);
       }
@@ -414,7 +447,7 @@ export async function migrateSnapshotToSqliteAndDrive(
       for (const e of snapshot.edits) {
         const key = pairKey(e.sessionId, e.assetId);
         snapshotEditKeys.add(key);
-        if (!owned.sessions.has(e.sessionId)) continue;
+        if (!owned.sessions.has(e.sessionId) || backendChild(e.sessionId, "edit", e.assetId)) continue;
         const addressJson = JSON.stringify(e.addressLines);
         const existing = editRow.get(e.sessionId, e.assetId) as
           | { item_order: number; folder_number: number | null; timestamp_value: string; address_lines_json: string }
@@ -430,8 +463,7 @@ export async function migrateSnapshotToSqliteAndDrive(
           );
           owned.edits.add(key);
           summary.editsImported++;
-        } else if (owned.edits.has(key) || recoveredSessions.has(e.sessionId)) {
-          owned.edits.add(key);
+        } else if (owned.edits.has(key)) {
           if (
             Number(existing.item_order) !== e.order ||
             (existing.folder_number === null ? null : Number(existing.folder_number)) !== e.folderNumber ||
@@ -451,8 +483,12 @@ export async function migrateSnapshotToSqliteAndDrive(
         // Existing row not owned by this migration: leave untouched.
       }
       for (const key of [...owned.edits]) {
-        if (snapshotEditKeys.has(key)) continue;
         const [sessionId, assetId] = JSON.parse(key) as [string, string];
+        if (backendChild(sessionId, "edit", assetId)) {
+          owned.edits.delete(key);
+          continue;
+        }
+        if (snapshotEditKeys.has(key)) continue;
         db.prepare("DELETE FROM edits WHERE session_id = ? AND asset_id = ?").run(sessionId, assetId);
         owned.edits.delete(key);
       }
@@ -735,13 +771,19 @@ export async function migrateSnapshotToSqliteAndDrive(
 }
 
 function targetFingerprint(db: DatabaseSync, sessionIds: string[], assetIds: string[]): string {
-  const session = db.prepare("SELECT * FROM sessions WHERE id = ?");
+  // Keep the v3 serialized shape when no child-write records exist.
+  const session = db.prepare(`SELECT id, name, kind, created_at, updated_at, image_count, settings_json,
+    excel_info_json, excel_asset_id FROM sessions WHERE id = ?`);
   const edits = db.prepare("SELECT * FROM edits WHERE session_id = ? ORDER BY asset_id");
   const folders = db.prepare("SELECT * FROM folders WHERE session_id = ? ORDER BY folder_number");
+  const changes = db.prepare("SELECT kind, child_id FROM session_backend_children WHERE session_id = ? ORDER BY kind, child_id");
   const mapping = db.prepare("SELECT * FROM asset_mappings WHERE asset_id = ?");
   const photo = db.prepare("SELECT * FROM original_photos WHERE id = ?");
   return createHash("sha256").update(JSON.stringify([
-    sessionIds.map((id) => [id, session.get(id), edits.all(id), folders.all(id)]),
+    sessionIds.map((id) => {
+      const writes = changes.all(id);
+      return [id, session.get(id), edits.all(id), folders.all(id), ...(writes.length ? [writes] : [])];
+    }),
     assetIds.map((id) => {
       const row = mapping.get(id);
       return [id, row, typeof row?.photo_id === "string" ? photo.get(row.photo_id) : null];
@@ -816,19 +858,43 @@ export async function verifyMigration(
   }
 
   // Scope counts to this browser snapshot; other browsers may already use this SQLite DB.
-  const sessionById = db.prepare("SELECT * FROM sessions WHERE id = ?");
+  const sessionById = db.prepare("SELECT *, COALESCE(pre_edit_updated_at, updated_at) AS metadata_updated_at FROM sessions WHERE id = ?");
   const folderById = db.prepare("SELECT * FROM folders WHERE session_id = ? AND folder_number = ?");
   const assetById = db.prepare("SELECT * FROM asset_mappings WHERE asset_id = ?");
   const photoById = db.prepare("SELECT * FROM original_photos WHERE id = ?");
-  const editCount = db.prepare("SELECT COUNT(*) as c FROM edits WHERE session_id = ?");
-  const folderCount = db.prepare("SELECT COUNT(*) as c FROM folders WHERE session_id = ?");
+  const ownedSessions = new Set(storedState.owned.sessions);
+  const backendChild = backendChildLookup(db);
+  const preserved = (id: string, kind: "folder" | "edit", key: string | number) => ownedSessions.has(id) && backendChild(id, kind, key);
+  const retainedFolder = backendFolderDependency(db);
+  const sourceFolderKeys = new Set(snapshot.folders.map(({ sessionId, folderNumber }) => pairKey(sessionId, folderNumber)));
+  const liveEdits = db.prepare("SELECT asset_id, folder_number FROM edits WHERE session_id = ?");
+  const liveFolders = db.prepare("SELECT folder_number FROM folders WHERE session_id = ?");
   const sourceSessionIds = new Set(snapshot.sessions.map(({ id }) => id));
   const sqliteSessions = snapshot.sessions.filter(({ id }) => sessionById.get(id)).length;
   const assetRows = snapshot.assets.map(({ assetId }) => assetById.get(assetId)).filter((row) => row !== undefined);
   const sqliteAssetMaps = assetRows.length;
   const sqlitePhotos = assetRows.filter(({ photo_id }) => typeof photo_id === "string" && photoById.get(photo_id)).length;
-  const sqliteEdits = snapshot.sessions.reduce((count, { id }) => count + Number(editCount.get(id)?.c), 0);
-  const sqliteFolders = snapshot.sessions.reduce((count, { id }) => count + Number(folderCount.get(id)?.c), 0);
+  // Report actual counts; require exact parity for the source-managed subset.
+  // A backend-owned row (including a tombstone) takes precedence by key.
+  const sourceEdits = snapshot.edits.filter((e) => !preserved(e.sessionId, "edit", e.assetId));
+  const sourceFolders = snapshot.folders.filter((f) => !preserved(f.sessionId, "folder", f.folderNumber));
+  let sqliteEdits = 0, sqliteFolders = 0, managedEdits = 0, managedFolders = 0;
+  for (const { id } of snapshot.sessions) {
+    for (const { asset_id, folder_number } of liveEdits.all(id)) {
+      sqliteEdits++;
+      if (!preserved(id, "edit", String(asset_id))) managedEdits++;
+      else if (folder_number !== null && !folderById.get(id, folder_number)) {
+        issues.push({ category: "orphan", id: String(asset_id), message: "Edit backend tham chiếu thư mục không tồn tại." });
+      }
+    }
+    for (const { folder_number } of liveFolders.all(id)) {
+      sqliteFolders++;
+      const number = Number(folder_number);
+      if (preserved(id, "folder", number)) continue;
+      if (ownedSessions.has(id) && !sourceFolderKeys.has(pairKey(id, number)) && retainedFolder.get(id, number)) continue;
+      managedFolders++;
+    }
+  }
 
   const counts = {
     source: {
@@ -858,16 +924,16 @@ export async function verifyMigration(
       message: `Số lượng asset_mappings lệch: nguồn=${snapshot.assets.length}, SQLite=${sqliteAssetMaps}.`,
     });
   }
-  if (sqliteEdits !== snapshot.edits.length) {
+  if (managedEdits !== sourceEdits.length) {
     issues.push({
       category: "count",
-      message: `Số lượng edits lệch: nguồn=${snapshot.edits.length}, SQLite=${sqliteEdits}.`,
+      message: `Số lượng edits thuộc nguồn lệch: nguồn=${sourceEdits.length}, SQLite=${managedEdits}.`,
     });
   }
-  if (sqliteFolders !== snapshot.folders.length) {
+  if (managedFolders !== sourceFolders.length) {
     issues.push({
       category: "count",
-      message: `Số lượng folders lệch: nguồn=${snapshot.folders.length}, SQLite=${sqliteFolders}.`,
+      message: `Số lượng folders thuộc nguồn lệch: nguồn=${sourceFolders.length}, SQLite=${managedFolders}.`,
     });
   }
 
@@ -906,7 +972,7 @@ export async function verifyMigration(
   for (const session of snapshot.sessions) {
     const row = sessionById.get(session.id);
     if (!row || row.name !== session.name || row.kind !== session.kind || row.image_count !== session.imageCount ||
-        row.created_at !== session.createdAt || row.updated_at !== session.updatedAt ||
+        row.created_at !== session.createdAt || row.metadata_updated_at !== session.updatedAt ||
         row.settings_json !== (session.settings ? JSON.stringify(session.settings) : null) ||
         row.excel_info_json !== (session.excelInfo ? JSON.stringify(session.excelInfo) : null) ||
         row.excel_asset_id !== (session.excelAssetId ?? null)) mismatch(session.id, "Metadata phiên không khớp dữ liệu nguồn.");
@@ -914,7 +980,7 @@ export async function verifyMigration(
       issues.push({ category: "orphan", id: session.excelAssetId, message: "Phiên tham chiếu Excel không có trong nguồn." });
     }
   }
-  for (const folder of snapshot.folders) {
+  for (const folder of sourceFolders) {
     const row = folderById.get(folder.sessionId, folder.folderNumber);
     if (!row || row.label !== folder.label || row.missing_address !== Number(folder.missingAddress) ||
         row.address_lines_json !== JSON.stringify(folder.addressLines)) {
@@ -1031,7 +1097,7 @@ export async function verifyMigration(
   }
 
   // Verify edit metadata parity (timestamp + addressLines).
-  for (const e of snapshot.edits) {
+  for (const e of sourceEdits) {
     if (sourceAssets.get(e.assetId) !== "image" || (e.folderNumber !== null && !folderById.get(e.sessionId, e.folderNumber))) {
       issues.push({ category: "orphan", id: e.assetId, message: "Edit tham chiếu ảnh hoặc thư mục không có trong nguồn." });
     }

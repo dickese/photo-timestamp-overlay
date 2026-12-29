@@ -6,7 +6,9 @@ import { getDriveAdapter } from "../../../lib/persistenceRepository";
 import { closeDefaultDb, DB_PATH_ENV, getDefaultDb } from "../../../lib/sqliteDb";
 import { SqliteSessionRepository } from "../../../lib/sqliteSessionRepository";
 import type { AssetKind, SessionKind } from "../../../types/session";
-import { PATCH, PUT } from "./[id]/[[...resource]]/route";
+import { finalizeMigrationCutover, migrateSnapshotToSqliteAndDrive, migrationSnapshotHash, verifyMigration } from "../../../lib/migrationEngine";
+import type { IndexedDbMigrationSnapshot } from "../../../lib/legacySessionSnapshot";
+import { DELETE, PATCH, PUT } from "./[id]/[[...resource]]/route";
 import { PUT as putAsset } from "./assets/[id]/content/route";
 import { POST } from "./route";
 
@@ -66,6 +68,67 @@ describe("session route writes", () => {
   afterEach(() => {
     closeDefaultDb();
     vi.unstubAllEnvs();
+  });
+
+  it.each(["folder PUT", "edit DELETE", "source removal", "edit PUT with source removal"] as const)("reconciles an unowned v1 partial import after %s", async (scenario) => {
+    vi.stubEnv("PHOTO_OVERLAY_DRIVE_MODE", "fake");
+    const drive = getDriveAdapter();
+    const db = getDefaultDb();
+    const id = "v1-" + scenario;
+    const assetId = id + "-image";
+    const folder = { sessionId: id, folderNumber: 1, label: "legacy folder", addressLines: ["A", "B", "C"] as [string, string, string], missingAddress: false };
+    const image = new Blob(["legacy"], { type: "image/png" });
+    const snapshot: IndexedDbMigrationSnapshot = {
+      sessions: [{ id, name: "Legacy", kind: "batch", createdAt: timestamp, updatedAt: timestamp, imageCount: 1 }],
+      folders: [folder],
+      edits: [{ sessionId: id, assetId, order: 0, folderNumber: 1, timestampValue: "", addressLines: folder.addressLines }],
+      assets: [{ assetId, blob: image, kind: "image", mimeType: image.type, size: image.size, fileName: "old.png", width: 1, height: 1, createdAt: timestamp }],
+    };
+    // v1 wrote metadata and pending mappings but had no ownership marker.
+    db.prepare("INSERT INTO sessions (id, name, kind, created_at, updated_at, image_count) VALUES (?, 'Legacy', 'batch', ?, ?, 1)").run(id, timestamp, timestamp);
+    db.prepare("INSERT INTO folders VALUES (?, 1, 'legacy folder', ?, 0)").run(id, JSON.stringify(folder.addressLines));
+    db.prepare("INSERT INTO edits VALUES (?, ?, 0, 1, '', ?)").run(id, assetId, JSON.stringify(folder.addressLines));
+    db.prepare(`INSERT INTO original_photos (id, mime_type, size_bytes, width, height, upload_state, correlation_key, created_at, updated_at)
+      VALUES (?, 'image/png', ?, 1, 1, 'pending', ?, ?, ?)`).run(assetId, image.size, `idb-asset:${assetId}`, timestamp, timestamp);
+    db.prepare(`INSERT INTO asset_mappings (asset_id, photo_id, kind, file_name, mime_type, size_bytes, width, height,
+      upload_state, correlation_key, created_at, updated_at) VALUES (?, ?, 'image', 'old.png', 'image/png', ?, 1, 1, 'pending', ?, ?, ?)`)
+      .run(assetId, assetId, image.size, `idb-asset:${assetId}`, timestamp, timestamp);
+
+    if (scenario === "folder PUT") {
+      expect((await PUT(request("PUT", `/${id}/folders`, { ...folder, label: "backend folder" }), {
+        params: Promise.resolve({ id, resource: ["folders"] }),
+      })).status).toBe(204);
+    } else if (scenario === "edit DELETE") {
+      expect((await DELETE(new Request(`http://localhost/api/sessions/${id}/edits/${assetId}`, {
+        method: "DELETE", headers: { Authorization: `Bearer ${accessToken}` },
+      }), { params: Promise.resolve({ id, resource: ["edits", assetId] }) })).status).toBe(204);
+    } else if (scenario === "source removal") {
+      snapshot.folders = [];
+      snapshot.edits = [];
+      snapshot.assets = [];
+      snapshot.sessions[0].imageCount = 0;
+    } else {
+      const { driveFileId } = await drive.uploadOriginal({ bytes: new Uint8Array(await image.arrayBuffer()),
+        mimeType: image.type, correlationKey: `idb-asset:${assetId}` });
+      for (const table of ["asset_mappings", "original_photos"]) {
+        db.prepare(`UPDATE ${table} SET upload_state = 'completed', drive_file_id = ? WHERE correlation_key = ?`)
+          .run(driveFileId, `idb-asset:${assetId}`);
+      }
+      expect((await putEdit(id, assetId, 1, 3)).status).toBe(204);
+      snapshot.folders = [];
+      snapshot.edits = [];
+      snapshot.assets = [];
+      snapshot.sessions[0].imageCount = 0;
+    }
+
+    expect((await migrateSnapshotToSqliteAndDrive(snapshot, db, drive)).assetsFailed).toEqual([]);
+    expect(repo.listFolders(id)).toEqual(scenario === "source removal" ? [] : [{ ...folder, label: scenario === "folder PUT" ? "backend folder" : folder.label }]);
+    expect(repo.listEdits(id)).toEqual(scenario === "folder PUT" ? snapshot.edits : scenario === "edit PUT with source removal"
+      ? [{ sessionId: id, assetId, order: 3, folderNumber: 1, timestampValue: "", addressLines }] : []);
+    const verified = await verifyMigration(snapshot, db, drive);
+    expect(verified.issues).toEqual([]);
+    expect(verified.cutoverReady).toBe(true);
+    expect(finalizeMigrationCutover(migrationSnapshotHash(snapshot), verified.targetRevision!, db).status).toBe("finalized");
   });
 
   it.each([
@@ -141,6 +204,12 @@ describe("session route writes", () => {
 
     const again = new File([body], "reselected", { type: mime });
     expect(await sessionContentKey(again, mime, kind)).toBe(key);
+    if (kind === "image") {
+      // A pre-v3 upload has a completed Drive file but no content key yet.
+      await repo.saveAssetMap({ assetId: "first", kind, blob: body, mimeType: mime, size: body.size,
+        fileName: body.name, createdAt: timestamp, width: 0, height: 0 }, drive);
+      await expectError(await upload("first", changed, await sessionContentKey(changed, mime, kind)), 409, "conflict");
+    }
     expect((await upload("first", body, key)).status).toBe(204);
     expect((await upload("refresh-new-id", again, key)).status).toBe(204);
     expect(drive.uploadCalls - initialUploads).toBe(1);

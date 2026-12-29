@@ -1,7 +1,7 @@
 // Use only on a fresh test DB and a local server configured with fake Drive.
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
-import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, relative, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -16,7 +16,18 @@ if (!configuredDb || configuredDb !== process.env.PHOTO_OVERLAY_DB_PATH || proce
 const dbPath = await realpath(configuredDb);
 const tempRelative = relative(await realpath(tmpdir()), dbPath);
 assert.ok(tempRelative && !isAbsolute(tempRelative) && tempRelative !== ".." && !tempRelative.startsWith(`..${sep}`) &&
-  (await stat(dbPath)).isFile(), "Initialize a fresh disposable SQLite file under the OS temporary directory first");
+  (await stat(dbPath)).isFile(), "Create a fresh zero-byte file under the OS temporary directory first");
+
+async function assertFreshDb() {
+  assert.equal((await stat(dbPath)).size, 0, "The smoke DB must be a fresh zero-byte file");
+  for (const suffix of ["-wal", "-shm", "-journal"]) {
+    const sidecar = await lstat(dbPath + suffix).catch((error) => {
+      if (error.code !== "ENOENT") throw error;
+    });
+    assert.equal(sidecar, undefined, `The smoke DB already has a ${suffix} sidecar`);
+  }
+}
+await assertFreshDb();
 const token = process.env.PHOTO_OVERLAY_ACCESS_TOKEN;
 const auth = token ? { Authorization: `Bearer ${token}` } : {};
 const browser = await chromium.launch({ executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE, headless: true });
@@ -65,20 +76,13 @@ async function waitSession(kind, count = 1) {
 }
 
 try {
-  const inspection = new DatabaseSync(dbPath, { readOnly: true });
-  try {
-    for (const { name } of inspection.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name <> 'schema_migrations'").all()) {
-      assert.equal(inspection.prepare(`SELECT 1 FROM "${name.replaceAll('"', '""')}" LIMIT 1`).get(), undefined, `The smoke DB is not empty (${name})`);
-    }
-  } finally {
-    inspection.close();
-  }
   const proof = createHash("sha256").update(dbPath).digest("hex");
   const preflight = await get("/api/config", { ...auth, "X-Photo-Overlay-Smoke-Target": proof });
   assert.ok(preflight.ok(), `Smoke preflight failed: HTTP ${preflight.status()}`);
   const config = await preflight.json();
   assert.equal(config.smokeTargetConfirmed, true, "The server did not confirm fake Drive and this exact disposable DB");
   assert.equal(config.authRequired, Boolean(token));
+  await assertFreshDb();
   db = new DatabaseSync(dbPath);
   db.exec("PRAGMA busy_timeout = 5000");
   assert.equal((await page.goto(base.href))?.status(), 200);

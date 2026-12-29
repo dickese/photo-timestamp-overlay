@@ -9,10 +9,11 @@
 import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { resolveDatabasePath } from "./databaseConfig";
 import { PersistenceError, toPersistenceError } from "./persistenceErrors";
 
-export const DB_PATH_ENV = "PHOTO_OVERLAY_DB_PATH";
-export const LATEST_SCHEMA_VERSION = 3;
+export { DB_PATH_ENV } from "./databaseConfig";
+export const LATEST_SCHEMA_VERSION = 4;
 
 function assertServerRuntime(): void {
   if (typeof window !== "undefined") {
@@ -21,15 +22,6 @@ function assertServerRuntime(): void {
       "SQLite layer chỉ được phép chạy phía server.",
     );
   }
-}
-
-export function resolveDatabasePath(): string {
-  assertServerRuntime();
-  const configured = process.env[DB_PATH_ENV]?.trim();
-  if (configured && configured.length > 0) {
-    return configured;
-  }
-  return path.join(process.cwd(), "data", "photo-overlay.sqlite");
 }
 
 function runMigrations(db: DatabaseSync): void {
@@ -198,6 +190,22 @@ function runMigrations(db: DatabaseSync): void {
         PRAGMA user_version = 3;
       `);
       db.prepare("INSERT INTO schema_migrations (version, applied_at) VALUES (3, ?)").run(new Date().toISOString());
+    });
+  }
+
+  if (currentVersion < 4) {
+    withTransaction(db, () => {
+      db.exec(`
+        ALTER TABLE sessions ADD COLUMN pre_edit_updated_at TEXT;
+        CREATE TABLE session_backend_children (
+          session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+          kind TEXT NOT NULL CHECK (kind IN ('folder', 'edit')),
+          child_id TEXT NOT NULL,
+          PRIMARY KEY (session_id, kind, child_id)
+        );
+        PRAGMA user_version = 4;
+      `);
+      db.prepare("INSERT INTO schema_migrations (version, applied_at) VALUES (4, ?)").run(new Date().toISOString());
     });
   }
 }

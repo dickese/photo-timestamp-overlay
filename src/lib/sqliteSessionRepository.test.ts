@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { sessionContentKey } from "./contentFingerprint";
 import { FakeDriveAdapter } from "./driveAdapter";
 import { PersistenceError } from "./persistenceErrors";
 import { PersistenceRepository } from "./persistenceRepository";
@@ -143,17 +144,89 @@ describe("SQLite and Drive sessions", () => {
     const { id } = repo.createSession({ kind: "batch", name: "v2 session" });
     await repo.saveAssetMap(asset("v2-image"), drive);
     db.exec(`DROP INDEX idx_asset_mappings_content; DROP INDEX idx_asset_mappings_drive;
-      ALTER TABLE asset_mappings DROP COLUMN content_key; DELETE FROM schema_migrations WHERE version = 3;
+      ALTER TABLE asset_mappings DROP COLUMN content_key; DELETE FROM schema_migrations WHERE version > 2;
+      DROP TABLE session_backend_children; ALTER TABLE sessions DROP COLUMN pre_edit_updated_at;
       PRAGMA user_version = 2;
       INSERT INTO cleanup_jobs (drive_file_id, asset_id, correlation_key, status) VALUES ('old-drive', 'old', 'old-key', 'pending');`);
     db.close();
     db = openDatabase(join(directory, "sessions.sqlite"));
     repo = new SqliteSessionRepository(db);
-    expect(db.prepare("PRAGMA user_version").get()).toMatchObject({ user_version: 3 });
-    expect(db.prepare("SELECT version FROM schema_migrations ORDER BY version").all()).toEqual([{ version: 1 }, { version: 2 }, { version: 3 }]);
+    expect(db.prepare("PRAGMA user_version").get()).toMatchObject({ user_version: 4 });
+    expect(db.prepare("SELECT version FROM schema_migrations ORDER BY version").all()).toEqual([{ version: 1 }, { version: 2 }, { version: 3 }, { version: 4 }]);
     expect(db.prepare("SELECT * FROM cleanup_jobs").all()).toMatchObject([{ drive_file_id: "old-drive", status: "pending" }]);
     expect(repo.getSession(id)?.name).toBe("v2 session");
     expect(await repo.getAssetBlob("v2-image", () => drive)).toMatchObject({ metadata: { assetId: "v2-image" } });
+  });
+
+  it("upgrades the v3 schema from 0a6aedd without rewriting existing session data or content keys", async () => {
+    const original = asset("keyed-v3");
+    const key = await sessionContentKey(original.blob, original.mimeType, original.kind);
+    await repo.saveAssetMap(original, drive, key);
+    const session = repo.createSession({ kind: "queue", name: "v3 session" });
+    const existing = edit(session.id, original.assetId);
+    repo.upsertEdit(existing);
+    const previous = repo.getSession(session.id);
+    db.exec(`DROP TABLE session_backend_children; ALTER TABLE sessions DROP COLUMN pre_edit_updated_at;
+      DELETE FROM schema_migrations WHERE version = 4; PRAGMA user_version = 3;`);
+    db.close();
+    db = openDatabase(join(directory, "sessions.sqlite"));
+    repo = new SqliteSessionRepository(db);
+    expect(db.prepare("PRAGMA user_version").get()).toMatchObject({ user_version: 4 });
+    expect(repo.getSession(session.id)).toEqual(previous);
+    expect(repo.listEdits(session.id)).toEqual([existing]);
+    expect(db.prepare("SELECT content_key FROM asset_mappings WHERE asset_id = ?").get(original.assetId)).toEqual({ content_key: key });
+    expect(db.prepare("SELECT * FROM session_backend_children").all()).toEqual([]);
+    repo.deleteEdit(session.id, original.assetId);
+    expect(db.prepare("SELECT * FROM session_backend_children").all()).toMatchObject([{ kind: "edit", child_id: original.assetId }]);
+  });
+
+  it.each(["same ID", "new ID", "changed bytes"] as const)("reconciles a completed v2 mapping with %s after upgrade", async (scenario) => {
+    const original = asset("legacy");
+    await repo.saveAssetMap(original, drive);
+    const [oldDriveId] = drive.listFileIds();
+    db.exec(`DROP INDEX idx_asset_mappings_content; DROP INDEX idx_asset_mappings_drive;
+      ALTER TABLE asset_mappings DROP COLUMN content_key; DELETE FROM schema_migrations WHERE version >= 3;
+      DROP TABLE session_backend_children; ALTER TABLE sessions DROP COLUMN pre_edit_updated_at;
+      PRAGMA user_version = 2;`);
+    db.close();
+    db = openDatabase(join(directory, "sessions.sqlite"));
+    repo = new SqliteSessionRepository(db);
+    const lookup = db.prepare("SELECT drive_file_id, content_key FROM asset_mappings WHERE asset_id = ?");
+    expect(lookup.get("legacy")).toMatchObject({ drive_file_id: oldDriveId, content_key: null });
+    const changed = asset("legacy", new Blob(["modified"], { type: original.mimeType })); // same size, different bytes
+    const key = await sessionContentKey(original.blob, original.mimeType, original.kind);
+    const changedKey = await sessionContentKey(changed.blob, changed.mimeType, changed.kind);
+    if (scenario === "changed bytes") {
+      await expect(repo.saveAssetMap(changed, drive, changedKey)).rejects.toMatchObject({ code: "conflict" });
+      expect(lookup.get("legacy")).toMatchObject({ drive_file_id: oldDriveId, content_key: null });
+      await repo.saveAssetMap({ ...changed, assetId: "new" }, drive, changedKey);
+      expect(lookup.get("new")).toMatchObject({ content_key: changedKey });
+      expect(lookup.get("new")?.drive_file_id).not.toBe(oldDriveId);
+      expect(drive.fileCount).toBe(2);
+    } else {
+      const id = scenario === "same ID" ? "legacy" : "new";
+      await repo.saveAssetMap({ ...original, assetId: id }, drive, key);
+      expect(lookup.get(id)).toMatchObject({ drive_file_id: oldDriveId, content_key: key });
+      expect(lookup.get("legacy")).toEqual(lookup.get(id));
+      expect(drive.fileCount).toBe(1);
+      expect(drive.uploadCalls).toBe(1);
+    }
+  });
+
+  it("limits a new ID to four legacy Drive probes and falls back to upload if no candidate is verified", async () => {
+    drive = new FakeDriveAdapter({ beforeDownload: (_id, attempt) => {
+      if (attempt === 1) throw new PersistenceError("remote_file_missing", "Unavailable legacy candidate");
+    } });
+    // With equal timestamps, probe order is by asset ID. The matching file is fifth.
+    for (let i = 0; i < 5; i++) {
+      const data = i === 4 ? "original" : `changed${i}`;
+      await repo.saveAssetMap(asset(`legacy-${i}`, new Blob([data], { type: "image/jpeg" })), drive);
+    }
+    db.prepare("UPDATE asset_mappings SET updated_at = 'same'").run();
+    const current = asset("upload-now");
+    await repo.saveAssetMap(current, drive, await sessionContentKey(current.blob, current.mimeType, current.kind));
+    expect(drive.downloadCalls).toBe(4);
+    expect(drive.fileCount).toBe(6);
   });
 
   it("reports typed Drive failure and retries the same asset", async () => {

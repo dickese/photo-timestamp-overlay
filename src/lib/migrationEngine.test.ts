@@ -126,7 +126,7 @@ async function seedLegacyIndexedDb() {
 }
 
 describe("migrationEngine (IndexedDB -> SQLite + Drive)", () => {
-  it.each(["modify", "delete"] as const)("rejects finalize and retains IndexedDB if a session was %s after verification", async (mutation) => {
+  it.each(["session PATCH", "session DELETE", "folder PUT", "edit DELETE"] as const)("rejects finalize and retains IndexedDB after a post-verification %s", async (mutation) => {
     const idb = await seedLegacyIndexedDb();
     const snapshot = await readIndexedDbSnapshot(idb);
     const db = openDatabase(":memory:");
@@ -136,8 +136,10 @@ describe("migrationEngine (IndexedDB -> SQLite + Drive)", () => {
       const verification = await verifyMigration(snapshot, db, drive);
       expect(verification.cutoverReady).toBe(true);
       const repo = new SqliteSessionRepository(db);
-      if (mutation === "modify") repo.updateSession(snapshot.sessions[0].id, { name: "Changed backend data" });
-      else await repo.deleteSession(snapshot.sessions[0].id, () => drive);
+      if (mutation === "session PATCH") repo.updateSession(snapshot.sessions[0].id, { name: "Changed backend data" });
+      else if (mutation === "session DELETE") await repo.deleteSession(snapshot.sessions[0].id, () => drive);
+      else if (mutation === "folder PUT") repo.upsertFolder({ ...snapshot.folders[0], label: "Changed backend folder" });
+      else repo.deleteEdit(snapshot.edits[0].sessionId, snapshot.edits[0].assetId);
       await expect(deleteVerifiedLegacyDatabase(snapshot, () => {}, idb, {
         beforeDelete: async () => { finalizeMigrationCutover(migrationSnapshotHash(snapshot), verification.targetRevision!, db); },
       })).rejects.toMatchObject({ code: "conflict" });
@@ -157,6 +159,7 @@ describe("migrationEngine (IndexedDB -> SQLite + Drive)", () => {
       // ownership, then uploaded the pending assets separately.
       db.exec(`DROP INDEX idx_asset_mappings_content; DROP INDEX idx_asset_mappings_drive;
         ALTER TABLE asset_mappings DROP COLUMN content_key; DROP TABLE cleanup_jobs;
+        DROP TABLE session_backend_children; ALTER TABLE sessions DROP COLUMN pre_edit_updated_at;
         DELETE FROM schema_migrations WHERE version > 1; PRAGMA user_version = 1;`);
       const [session] = snapshot.sessions;
       db.prepare(`INSERT INTO sessions VALUES (?, 'Old name', ?, ?, ?, ?, NULL, NULL, ?)`).run(
