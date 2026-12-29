@@ -1,0 +1,26 @@
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "3000:3000"
+    environment:
+      NODE_ENV: production
+      # SQLite DB lives on the persistent volume below.
+      PHOTO_OVERLAY_DB_PATH: /app/data/photo-overlay.sqlite
+      # Supply encryption key and Google OAuth credentials from outside the volume (env/secret manager).
+      # Base64-encoded 32-byte key (e.g. `node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"`).
+      PHOTO_OVERLAY_ENCRYPTION_KEY: ""
+      GOOGLE_OAUTH_CLIENT_ID: ""
+      GOOGLE_OAUTH_CLIENT_SECRET: ""
+      # Optional encrypted refresh token payload (alternatively stored encrypted in SQLite app_credentials).
+      GOOGLE_OAUTH_REFRESH_TOKEN_ENCRYPTED: ""
+    volumes:
+      - sqlite_data:/app/data
+      - regenerable_cache:/app/cache
+    restart: unless-stopped
+
+volumes:
+  sqlite_data:
+  regenerable_cache:
