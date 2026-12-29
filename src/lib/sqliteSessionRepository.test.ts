@@ -5,6 +5,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { FakeDriveAdapter } from "./driveAdapter";
 import { PersistenceError } from "./persistenceErrors";
+import { PersistenceRepository } from "./persistenceRepository";
 import { openDatabase } from "./sqliteDb";
 import { SqliteSessionRepository } from "./sqliteSessionRepository";
 import type { AssetRecord, EditRecord } from "../types/session";
@@ -75,6 +76,79 @@ describe("SQLite and Drive sessions", () => {
     await repo.deleteSession(second.id, () => drive);
     expect(await repo.getAssetBlob("shared", () => drive)).toBeUndefined();
     expect(drive.fileCount).toBe(0);
+  });
+
+  it("preserves pending cleanup across reopen and processes other files if the first delete fails", async () => {
+    drive = new FakeDriveAdapter({ beforeDelete: (_id, attempt) => {
+      if (attempt === 1) throw new PersistenceError("transient_network", "Retry later");
+    } });
+    const { id } = repo.createSession({ kind: "queue", name: "Two files" });
+    for (const [order, assetId] of ["first", "second"].entries()) {
+      await repo.saveAssetMap(asset(assetId), drive);
+      repo.upsertEdit(edit(id, assetId, order));
+    }
+    const [firstId] = drive.listFileIds();
+    await repo.deleteSession(id, () => drive);
+    expect(repo.getSession(id)).toBeUndefined();
+    expect(drive.listFileIds()).toEqual([firstId]);
+    expect(db.prepare("SELECT * FROM cleanup_jobs WHERE status = 'pending'").all()).toEqual([
+      expect.objectContaining({ drive_file_id: firstId, attempts: 1, last_error: "transient_network: Retry later" }),
+    ]);
+    await expect(repo.saveAssetMap(asset("first"), drive)).rejects.toMatchObject({ code: "conflict" });
+    db.close();
+    db = openDatabase(join(directory, "sessions.sqlite"));
+    repo = new SqliteSessionRepository(db);
+    await Promise.all([repo.drainCleanupJobs(() => drive), repo.drainCleanupJobs(() => drive)]);
+    expect(drive.deleteCalls).toBe(3);
+    expect(drive.fileCount).toBe(0);
+    expect(db.prepare("SELECT status, attempts, last_error FROM cleanup_jobs WHERE drive_file_id = ?").get(firstId))
+      .toMatchObject({ status: "completed", attempts: 2, last_error: null });
+    expect(db.prepare("SELECT * FROM cleanup_jobs").all()).toHaveLength(2);
+  });
+
+  it("queues a removed edit or replaced Excel and accepts a confirmed missing file", async () => {
+    const excel = { ...asset("old-excel"), kind: "excel" as const };
+    await repo.saveAssetMap(excel, drive);
+    const { id } = repo.createSession({ kind: "batch", name: "Batch", excelAssetId: excel.assetId });
+    await repo.saveAssetMap(asset("isolated"), drive);
+    repo.upsertEdit(edit(id, "isolated"));
+    repo.deleteEdit(id, "isolated");
+    repo.updateSession(id, { excelAssetId: null });
+    expect(db.prepare("SELECT asset_id FROM cleanup_jobs WHERE status = 'pending' ORDER BY asset_id").all())
+      .toEqual([{ asset_id: "isolated" }, { asset_id: "old-excel" }]);
+    await drive.deleteOriginal(drive.listFileIds()[0]);
+    await repo.drainCleanupJobs(() => drive);
+    expect(drive.fileCount).toBe(0);
+    expect(db.prepare("SELECT * FROM cleanup_jobs WHERE status = 'completed'").all()).toHaveLength(2);
+    expect(repo.getSession(id)).toBeDefined();
+  });
+
+  it("checks all remaining references again before deleting a queued file", async () => {
+    const { id } = repo.createSession({ kind: "queue", name: "Queue" });
+    await repo.saveAssetMap(asset("also-in-library"), drive);
+    repo.upsertEdit(edit(id, "also-in-library"));
+    repo.deleteEdit(id, "also-in-library");
+    const [driveFileId] = drive.listFileIds();
+    const library = new PersistenceRepository(db);
+    const photo = library.createOriginalPhoto({ mimeType: "image/jpeg", sizeBytes: 8, correlationKey: "library" });
+    library.updateOriginalPhoto(photo.id, { driveFileId, uploadState: "completed" });
+    const address = library.createSavedAddress({ streetLine: "1 A", wardName: "B", provinceName: "C" });
+    library.createComposition({ photoId: photo.id, addressId: address.id, overlayTimestamp: "2026-01-01T08:00:00" });
+    await repo.drainCleanupJobs(() => drive);
+    expect(drive.deleteCalls).toBe(0);
+    expect(db.prepare("SELECT status FROM cleanup_jobs").get()).toMatchObject({ status: "pending" });
+  });
+
+  it("upgrades a v1 database without losing session records", () => {
+    const { id } = repo.createSession({ kind: "batch", name: "v1 session" });
+    db.exec("DROP TABLE cleanup_jobs; DELETE FROM schema_migrations WHERE version = 2; PRAGMA user_version = 1;");
+    db.close();
+    db = openDatabase(join(directory, "sessions.sqlite"));
+    repo = new SqliteSessionRepository(db);
+    expect(db.prepare("PRAGMA user_version").get()).toMatchObject({ user_version: 2 });
+    expect(db.prepare("SELECT version FROM schema_migrations ORDER BY version").all()).toEqual([{ version: 1 }, { version: 2 }]);
+    expect(db.prepare("SELECT * FROM cleanup_jobs").all()).toEqual([]);
+    expect(repo.getSession(id)?.name).toBe("v1 session");
   });
 
   it("reports typed Drive failure and retries the same asset", async () => {

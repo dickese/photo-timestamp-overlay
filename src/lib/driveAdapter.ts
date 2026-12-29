@@ -349,7 +349,12 @@ export class GoogleDriveAdapter implements DriveAdapter {
       if (response.ok) return response;
 
       const text = await response.text().catch(() => "");
-      const classified = classifyDriveHttpError(response.status, text, context);
+      let classified = classifyDriveHttpError(response.status, text, context);
+      if (init.method === "DELETE" && response.status !== 404 && classified.code === "remote_file_missing") {
+        // An explicit app-permission refusal (e.g. appNotAuthorizedToFile)
+        // is not proof of deletion. Keep the durable cleanup job retryable.
+        classified = new PersistenceError("auth_revoked", "Không có quyền xóa tệp trên Google Drive.");
+      }
 
       if (
         (classified.code === "rate_limited" ||

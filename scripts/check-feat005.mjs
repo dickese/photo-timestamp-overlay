@@ -1,12 +1,19 @@
 // Use only on a fresh test DB and a local server configured with fake Drive.
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { chromium } from "playwright-core";
 
 const base = new URL(process.argv[2] ?? "http://localhost:3000");
 if (!['localhost', '127.0.0.1', '[::1]'].includes(base.hostname)) throw new Error("Use a local dev server with a disposable DB.");
+const dbPath = process.env.PHOTO_OVERLAY_SMOKE_DB_PATH;
+if (!dbPath || dbPath !== process.env.PHOTO_OVERLAY_DB_PATH || process.env.PHOTO_OVERLAY_DRIVE_MODE !== "fake") {
+  throw new Error("Use a fresh disposable DB: set PHOTO_OVERLAY_SMOKE_DB_PATH and PHOTO_OVERLAY_DB_PATH to its path, and use fake Drive.");
+}
+const token = process.env.PHOTO_OVERLAY_ACCESS_TOKEN;
+const auth = token ? { Authorization: `Bearer ${token}` } : {};
 const browser = await chromium.launch({ executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE, headless: true });
 const temp = await mkdtemp(join(tmpdir(), "photo-feat005-browser-"));
 const errors = [];
@@ -14,28 +21,56 @@ const context = await browser.newContext({ acceptDownloads: true, permissions: [
 const page = await context.newPage();
 page.on("pageerror", (error) => errors.push(error.message));
 page.setDefaultTimeout(30_000);
+let db;
+
+function installFault(table, when) {
+  // Real backend fault on a disposable DB. No interception of HTTP responses or server-only test API.
+  db.exec(`CREATE TRIGGER feat005_smoke_fault BEFORE UPDATE ON ${table} WHEN ${when}
+    BEGIN SELECT RAISE(ABORT, 'FEAT-005 smoke injected SQLite write failure'); END;`);
+}
+
+function removeFault() {
+  db?.exec("DROP TRIGGER IF EXISTS feat005_smoke_fault");
+}
+
+function get(path, headers = auth) {
+  return context.request.get(new URL(path, base).href, { headers });
+}
 
 async function json(path) {
-  const response = await context.request.get(new URL(path, base).href);
+  const response = await get(path);
   assert.ok(response.ok(), `${path}: HTTP ${response.status()} ${await response.text()}`);
   return response.json();
 }
 
-async function waitSession(kind) {
+async function waitSession(kind, count = 1) {
   const response = await page.waitForResponse((event) => event.ok() && event.request().method() === "PATCH" &&
-    new URL(event.url()).pathname.startsWith("/api/sessions/") && event.request().postDataJSON()?.imageCount === 1);
+    new URL(event.url()).pathname.startsWith("/api/sessions/") && event.request().postDataJSON()?.imageCount === count);
   const { session } = await response.json();
   assert.equal(session.kind, kind);
-  assert.equal(session.imageCount, 1);
+  assert.equal(session.imageCount, count);
   return session;
 }
 
 try {
   assert.equal((await page.goto(base.href))?.status(), 200);
+  assert.equal((await json("/api/config")).authRequired, Boolean(token));
+  if (token) {
+    const accessInput = page.locator("#owner-access-token");
+    await accessInput.fill("invalid-smoke-token");
+    await accessInput.press("Enter");
+    await page.getByRole("alert").filter({ hasText: "Mã truy cập không đúng" }).waitFor();
+    await accessInput.fill(token);
+    await accessInput.press("Enter");
+  }
   const compositionUI = page.getByRole("region", { name: "Composition", exact: true });
   await compositionUI.waitFor();
   assert.equal((await json("/api/compositions")).items.length, 0);
   assert.equal((await json("/api/sessions")).items.length, 0);
+  assert.equal((await json("/api/photos")).items.length, 0);
+  assert.ok((await stat(dbPath)).isFile());
+  db = new DatabaseSync(dbPath);
+  db.exec("PRAGMA busy_timeout = 5000");
   const dataUrl = await page.evaluate(() => {
     const canvas = document.createElement("canvas");
     canvas.width = 960;
@@ -53,8 +88,15 @@ try {
   await compositionUI.getByRole("button", { name: "Tải ảnh lên", exact: true }).click();
   await compositionUI.getByText("Đã chọn ảnh gốc.", { exact: true }).waitFor();
   const testPhoto = (await json("/api/photos")).items[0];
+  assert.match(testPhoto.driveFileId, /^fake-drive-/);
+  assert.equal(db.prepare("SELECT drive_file_id FROM original_photos WHERE id = ?").get(testPhoto.id)?.drive_file_id, testPhoto.driveFileId,
+    "The smoke DB must be the same file the server uses");
+  await page.reload();
+  await compositionUI.getByLabel("Tệp ảnh gốc").setInputFiles({ ...image, name: "reselected.png" });
+  const secondUpload = page.waitForResponse((response) => response.url().endsWith("/api/photos") && response.request().method() === "POST");
   await compositionUI.getByRole("button", { name: "Tải ảnh lên", exact: true }).click();
   await compositionUI.getByText("Đã chọn ảnh gốc.", { exact: true }).waitFor();
+  assert.equal((await (await secondUpload).json()).uploaded, false);
   assert.deepEqual((await json("/api/photos")).items.map((photo) => photo.driveFileId), [testPhoto.driveFileId]);
   await compositionUI.getByText("Thêm địa chỉ", { exact: true }).click();
   await compositionUI.getByLabel("Số nhà, đường").fill("10 Đường A");
@@ -78,7 +120,7 @@ try {
   const after = (await json(`/api/compositions/${initial.id}`)).composition;
   assert.match(after.overlayTimestamp, /^2026-12-20T10:30/);
   assert.equal(after.photoId, initial.photoId);
-  const original = await context.request.get(new URL(`/api/photos/${initial.photoId}/content`, base).href);
+  const original = await get(`/api/photos/${initial.photoId}/content`);
   assert.ok(original.ok());
   assert.deepEqual(await original.body(), png);
 
@@ -91,32 +133,72 @@ try {
   await compositionUI.getByText("Đã sao chép ảnh PNG.", { exact: true }).waitFor();
   assert.equal(await page.evaluate(async () => (await navigator.clipboard.read())[0].types.includes("image/png")), true);
 
-  const compositionGlob = `**/api/compositions/${initial.id}`;
-  await page.route(compositionGlob, (route) => route.request().method() === "PATCH"
-    ? route.fulfill({ status: 500, json: { error: { code: "db_error", message: "Smoke test: save rejected" } } }) : route.continue());
+  installFault("compositions", "1 = 1");
+  const failedPatch = page.waitForResponse((response) => response.url().endsWith(`/api/compositions/${initial.id}`) && response.request().method() === "PATCH");
   await timestamp.fill("2026-12-20T11:45:00");
   await compositionUI.getByRole("alert").filter({ hasText: "[db_error]" }).waitFor();
+  assert.equal((await failedPatch).status(), 500);
   assert.equal(await saved.isVisible(), false);
   assert.match(await timestamp.inputValue(), /^2026-12-20T11:45/);
   assert.equal((await json(`/api/compositions/${initial.id}`)).composition.overlayTimestamp, after.overlayTimestamp);
-  await page.unroute(compositionGlob);
+  removeFault();
   await compositionUI.getByRole("button", { name: "Thử lưu lại" }).click();
   await saved.waitFor();
   assert.match((await json(`/api/compositions/${initial.id}`)).composition.overlayTimestamp, /^2026-12-20T11:45/);
 
-  const queueSaved = waitSession("queue");
+  installFault("asset_mappings", "NEW.upload_state = 'completed'");
+  const queueFailed = page.waitForResponse((response) => response.url().endsWith("/content") && response.request().method() === "PUT");
   await page.locator("#photo-upload").setInputFiles(image);
+  const failedQueueResponse = await queueFailed;
+  assert.ok(failedQueueResponse.status() >= 500);
+  const failedQueueAssetPath = new URL(failedQueueResponse.url()).pathname;
+  const queueRetry = page.getByRole("button", { name: "Thử lưu lại vào máy chủ" }).first();
+  await queueRetry.waitFor();
+  removeFault();
+  const queueSaved = waitSession("queue");
+  const retriedQueueAsset = page.waitForResponse((response) => new URL(response.url()).pathname === failedQueueAssetPath && response.request().method() === "PUT");
+  await queueRetry.click();
+  assert.ok((await retriedQueueAsset).ok());
   const queue = await queueSaved;
   const queueEdits = (await json(`/api/sessions/${queue.id}/edits`)).items;
   assert.equal(queueEdits.length, 1);
-  const queueAsset = await context.request.get(new URL(`/api/sessions/assets/${queueEdits[0].assetId}/content`, base).href);
+  const queueAssetPath = `/api/sessions/assets/${queueEdits[0].assetId}/content`;
+  const queueAsset = await get(queueAssetPath);
   assert.ok(queueAsset.ok());
   assert.deepEqual(await queueAsset.body(), png);
+  if (token) {
+    for (const path of ["/api/config", "/api/photos", "/api/sessions", `/api/photos/${initial.photoId}/content`, queueAssetPath]) {
+      for (const headers of [{}, { Authorization: "Bearer invalid-smoke-token" }]) {
+        const denied = await get(path, headers);
+        assert.equal(denied.status(), 401, path);
+        const body = await denied.json();
+        assert.deepEqual(Object.keys(body), ["error"]);
+        assert.equal(body.error.code, "auth_required");
+        assert.equal(denied.headers()["x-asset-metadata"], undefined);
+      }
+    }
+  }
+  const cappedQueue = waitSession("queue", 20);
+  await page.locator("#photo-upload").setInputFiles(Array.from({ length: 20 }, (_, index) => ({ ...image, name: `queue-${index + 2}.png` })));
+  await page.getByText("Hàng đợi (20/20)", { exact: true }).waitFor();
+  await page.getByText(/không thêm: queue-21\.png/).waitFor();
+  assert.equal((await cappedQueue).id, queue.id);
+  assert.equal((await json(`/api/sessions/${queue.id}/edits`)).items.length, 20);
   const batchDir = join(temp, "batch");
   await mkdir(join(batchDir, "1"), { recursive: true });
   await writeFile(join(batchDir, "1", image.name), png);
-  const batchSaved = waitSession("batch");
+  installFault("asset_mappings", "NEW.upload_state = 'completed'");
+  const batchFailed = page.waitForResponse((response) => response.url().endsWith("/content") && response.request().method() === "PUT");
   await page.locator("#batch-folder-input").setInputFiles(batchDir);
+  const failedBatchResponse = await batchFailed;
+  assert.ok(failedBatchResponse.status() >= 500);
+  const batchRetry = page.getByRole("button", { name: "Thử lưu lại vào máy chủ" }).last();
+  await batchRetry.waitFor();
+  removeFault();
+  const batchSaved = waitSession("batch");
+  const retriedBatchAsset = page.waitForResponse((response) => response.url() === failedBatchResponse.url() && response.request().method() === "PUT");
+  await batchRetry.click();
+  assert.ok((await retriedBatchAsset).ok());
   const batch = await batchSaved;
   assert.equal((await json(`/api/sessions/${batch.id}/folders`)).items.length, 1);
 
@@ -148,31 +230,52 @@ try {
   }, dataUrl);
   await page.reload();
   const migration = page.getByRole("region", { name: "Di chuyển phiên cũ", exact: true });
-  const migrationGlob = "**/api/migration/import";
-  let firstImportStatus;
-  await page.route(migrationGlob, async (route) => {
-    const response = await route.fetch();
-    firstImportStatus = response.status();
-    await route.fulfill({ status: 422, json: { error: { code: "migration_verification_failed", message: "Smoke test: verification response rejected" } } });
-  });
+  installFault("asset_mappings", "NEW.asset_id = 'legacy-image' AND NEW.upload_state = 'completed'");
+  const failedImport = page.waitForResponse((response) => response.url().endsWith("/api/migration/import") && response.request().method() === "POST");
   await migration.getByRole("button", { name: "Di chuyển và xác minh" }).click();
-  await migration.getByRole("alert").filter({ hasText: "[migration_verification_failed]" }).waitFor();
-  assert.equal(firstImportStatus, 200);
+  await migration.getByRole("alert").waitFor();
+  const failedImportResponse = await failedImport;
+  assert.ok(failedImportResponse.status() >= 500);
   assert.equal(await compositionUI.isVisible(), false);
   assert.equal(await page.evaluate(async () => (await indexedDB.databases()).some((db) => db.name === "photo-overlay-sessions")), true);
-  await page.unroute(migrationGlob);
-  const migrated = page.waitForResponse((response) => response.url().endsWith("/api/migration/import"));
+  removeFault();
+  await page.evaluate(() => new Promise((resolve, reject) => {
+    const request = indexedDB.open("photo-overlay-sessions");
+    request.onerror = () => reject(request.error);
+    request.onsuccess = () => {
+      const db = request.result;
+      const tx = db.transaction("sessions", "readwrite");
+      const sessions = tx.objectStore("sessions");
+      const session = sessions.get("legacy-smoke");
+      session.onsuccess = () => sessions.put({ ...session.result, name: "Legacy smoke after retry" });
+      tx.oncomplete = () => { db.close(); resolve(); };
+      tx.onerror = () => { db.close(); reject(tx.error); };
+    };
+  }));
+  const isMigrationRequest = (response) => response.url().endsWith("/api/migration/import") && response.request().method() === "POST";
+  const migrated = page.waitForResponse((response) => isMigrationRequest(response) &&
+    response.request().headers()["content-type"]?.startsWith("multipart/form-data"));
+  const finalized = page.waitForResponse((response) => isMigrationRequest(response) &&
+    response.request().headers()["content-type"]?.startsWith("application/json"));
   await migration.getByRole("button", { name: "Thử di chuyển lại" }).click();
   const { summary, verification } = await (await migrated).json();
   assert.equal(verification?.cutoverReady, true);
   assert.equal(summary.assetsSkippedAlreadyUploaded, 1);
   assert.equal(summary.assetsUploaded, 0);
+  assert.equal((await (await finalized).json()).finalized, true);
   await compositionUI.waitFor();
   assert.equal(await page.evaluate(async () => (await indexedDB.databases()).some((db) => db.name === "photo-overlay-sessions")), false);
+  assert.equal((await json("/api/sessions/legacy-smoke")).session.name, "Legacy smoke after retry");
   assert.equal((await json("/api/sessions/legacy-smoke/edits")).items[0].timestampValue, "2026-12-20T09:00:00");
   assert.deepEqual(errors, []);
-  console.log("PASS: composition upload/idempotency, address, preview/PATCH, download/copy, failure/retry, reopen; queue + batch persistence; migration failure retention, resume and verified cutover.");
+  console.log(`PASS: composition upload/reselect, address, preview/PATCH, download/copy, SQLite failure/retry, reopen; queue cap 20 + queue/batch upload recovery; migration backend failure, changed source, retry and verified cutover; auth ${token ? "verified" : "disabled"}.`);
+} catch (error) {
+  const details = error instanceof Error ? error.stack ?? error.message : String(error);
+  console.error(token ? details.replaceAll(token, "[redacted]") : details);
+  process.exitCode = 1;
 } finally {
+  removeFault();
+  db?.close();
   await browser.close();
   await rm(temp, { recursive: true, force: true });
 }

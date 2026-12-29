@@ -15,6 +15,7 @@ export type UploadState =
   | "missing_remote";
 
 export type PersistenceErrorCode =
+  | "auth_required"
   | "auth_revoked"
   | "remote_file_missing"
   | "drive_storage_full"

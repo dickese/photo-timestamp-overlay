@@ -18,6 +18,27 @@ Khi kiểm thử cục bộ, đặt tường minh `PHOTO_OVERLAY_DRIVE_MODE=fake
 
 Khi có kho phiên cũ trong trình duyệt, đóng các tab chạy phiên bản cũ rồi chọn **Di chuyển và xác minh**. Chỉ khi máy chủ xác nhận metadata và các tệp đọc lại từ Drive khớp nguồn, ứng dụng mới xóa kho cũ và mở trình chỉnh sửa. Có thể thử lại nếu kết nối lỗi; không cần xóa thủ công dữ liệu cũ.
 
+## Truy cập máy chủ, mã chủ sở hữu & Docker
+
+Máy chủ chỉ nên nghe trên loopback. Khi chạy trực tiếp, dùng `npm run dev -- -H 127.0.0.1`; khi chạy Docker, `docker compose up --build` chỉ mở `127.0.0.1:3000` ra máy chủ, và truyền `PHOTO_OVERLAY_ACCESS_TOKEN` từ môi trường host vào container. Mở ứng dụng qua loopback hoặc HTTPS để trình duyệt có thể tính khóa upload theo nội dung ảnh.
+
+Đặt `PHOTO_OVERLAY_ACCESS_TOKEN` thành chuỗi dài, ngẫu nhiên (ví dụ `node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"`) để bật xác thực dùng chung cho **toàn bộ** `/api/*`, kể cả `/api/config`:
+
+- Thiếu hoặc sai header `Authorization: Bearer <mã>` (hoặc sai scheme) trả `401` JSON `{"error":{"code":"auth_required","message":"..."}}`; so sánh bằng `timingSafeEqual` trên digest SHA-256 và không lộ mã, độ dài mã hay chi tiết máy chủ. Mọi Route Handler gọi `authorizeApiRequest(request)` ngay đầu hàm (không dùng Next.js proxy để tránh cắt body >10MB của upload/migration).
+- `GET /api/config` chỉ trả `200` khi mã hợp lệ hoặc khi chưa cấu hình mã: `{"authRequired": true, "authenticated": true}` hoặc `{"authRequired": false, "authenticated": true}` (chỉ boolean, không chứa mã). Khi chưa đặt `PHOTO_OVERLAY_ACCESS_TOKEN`, `authRequired` là `false` và mọi API hoạt động không cần mã — chỉ chấp nhận được khi đã khóa loopback.
+- Trình duyệt hiện khối **Truy cập máy chủ** với ô **Mã truy cập chủ sở hữu** và nút **Mở khóa** khi máy chủ yêu cầu mã. Mã đúng được lưu trong `sessionStorage` (khóa `photo-overlay.access-token`, mất khi đóng tab) và `src/lib/clientApi.ts` tự gắn `Authorization: Bearer` cho mọi lời gọi API, bao gồm luồng **Di chuyển và xác minh** dữ liệu phiên cũ. Tải lại trang trong cùng tab vẫn giữ mã; nếu mã bị đổi giữa chừng, API trả `auth_required` và giao diện hỏi lại mã mà vẫn giữ draft trong bộ nhớ trình duyệt.
+
+Kiểm tra nhanh bằng curl (khi đã đặt `PHOTO_OVERLAY_ACCESS_TOKEN`):
+
+```bash
+curl -i http://127.0.0.1:3000/api/config                 # 401 auth_required
+curl -i -H "Authorization: Bearer $PHOTO_OVERLAY_ACCESS_TOKEN" http://127.0.0.1:3000/api/config
+curl -i http://127.0.0.1:3000/api/photos                 # 401 auth_required
+curl -i -H "Authorization: Bearer $PHOTO_OVERLAY_ACCESS_TOKEN" http://127.0.0.1:3000/api/photos
+```
+
+Smoke test trình duyệt với mã chủ sở hữu: chạy máy chủ local (`127.0.0.1`/`localhost`) với `PHOTO_OVERLAY_ACCESS_TOKEN=<mã>`, `PHOTO_OVERLAY_DRIVE_MODE=fake`, DB tạm mới; mở trang, thử mã sai (báo **Mã truy cập không đúng.**), nhập mã đúng để vào trình chỉnh sửa, xác nhận `sessionStorage["photo-overlay.access-token"]` có mã và tab Network gửi `Authorization: Bearer`; đóng tab/mở lại phải nhập lại mã. Luồng **Di chuyển và xác minh** chỉ chạy sau khi đã mở khóa và tự dùng chung header này.
+
 ## Cấu trúc
 
 ```text
@@ -25,12 +46,18 @@ src/
 ├── app/
 │   ├── globals.css          # Tailwind v4 + font hệ thống
 │   ├── layout.tsx           # Metadata, <html lang="vi">
-│   └── page.tsx             # Server Component: tiêu đề + <OverlayEditor />
+│   ├── page.tsx             # Server Component: truy cập động + <AccessGate><OverlayEditor />
+│   └── api/config/route.ts  # Probe authRequired/authenticated (được bảo vệ như mọi /api/*)
 ├── components/
-│   └── OverlayEditor.tsx    # Client Component: upload, form, preview, tải JPG
+│   ├── AccessGate.tsx       # Client Component: nhập mã chủ sở hữu (sessionStorage)
+│   ├── OverlayEditor.tsx    # Client Component: upload, form, preview, tải JPG
+│   └── LegacyMigrationGate.tsx
 ├── lib/
 │   ├── overlayLayout.ts     # Pure logic: format, gom dòng, tính layout
 │   ├── overlayLayout.test.ts
+│   ├── apiAuth.ts           # Kiểm tra Bearer timingSafeEqual (server-only)
+│   ├── apiRouteAuth.ts      # authorizeApiRequest(request) cho mọi Route Handler
+│   ├── clientApi.ts         # fetch dùng chung + đính Bearer từ sessionStorage
 │   └── canvasRenderer.ts    # Browser-only: vẽ Canvas 2D + xuất JPEG
 └── types/
     └── overlay.ts           # Types + DEFAULT_OVERLAY_CONFIG
@@ -67,4 +94,4 @@ Mỗi khi ảnh hoặc nội dung thay đổi, effect trong `OverlayEditor` vẽ
 ## Ghi chú
 
 - Canvas yêu cầu font `Roboto` được cài trên máy để hiển thị đúng thiết kế; nếu thiếu, trình duyệt tự fallback sang `Arial, sans-serif`. Demo không tải font từ mạng.
-- Unit test chạy trong Node, bao gồm SQLite tạm, Drive giả và dữ liệu IndexedDB cũ mô phỏng. Để chạy smoke test trên máy chủ dev dùng Drive giả, cấp `PLAYWRIGHT_CHROMIUM_EXECUTABLE` và chạy `node scripts/check-feat005.mjs http://localhost:3000` với DB kiểm thử trống.
+- Unit test chạy trong Node, bao gồm SQLite tạm, Drive giả và dữ liệu IndexedDB cũ mô phỏng. Để chạy smoke test trên máy chủ local dùng Drive giả, cần đủ các điều kiện: `PHOTO_OVERLAY_DRIVE_MODE=fake`; `PHOTO_OVERLAY_DB_PATH` trỏ tới tệp SQLite mới/disposable; `PHOTO_OVERLAY_SMOKE_DB_PATH` đặt **đúng bằng** `PHOTO_OVERLAY_DB_PATH`; máy chủ chỉ chạy local (`localhost`/`127.0.0.1`). Script chèn/gỡ trigger SQLite để tạo lỗi backend thật khi kiểm tra đường lỗi, nên không dùng DB thật. Script cũng kiểm tra được luồng mã chủ sở hữu khi đặt `PHOTO_OVERLAY_ACCESS_TOKEN` giống nhau ở cả máy chủ lẫn tiến trình test. Cấp thêm `PLAYWRIGHT_CHROMIUM_EXECUTABLE` rồi chạy `node scripts/check-feat005.mjs http://localhost:3000`.

@@ -12,7 +12,7 @@ import { DatabaseSync } from "node:sqlite";
 import { PersistenceError, toPersistenceError } from "./persistenceErrors";
 
 export const DB_PATH_ENV = "PHOTO_OVERLAY_DB_PATH";
-export const LATEST_SCHEMA_VERSION = 1;
+export const LATEST_SCHEMA_VERSION = 2;
 
 function assertServerRuntime(): void {
   if (typeof window !== "undefined") {
@@ -168,6 +168,26 @@ function runMigrations(db: DatabaseSync): void {
       throw toPersistenceError(error, "db_error", "khởi tạo schema SQLite v1");
     }
   }
+
+  if (currentVersion < 2) {
+    withTransaction(db, () => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS cleanup_jobs (
+          drive_file_id TEXT PRIMARY KEY,
+          asset_id TEXT NOT NULL,
+          correlation_key TEXT NOT NULL,
+          status TEXT NOT NULL CHECK (status IN ('pending', 'completed')),
+          attempts INTEGER NOT NULL DEFAULT 0,
+          last_error TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_cleanup_jobs_pending
+          ON cleanup_jobs (status, correlation_key);
+        PRAGMA user_version = 2;
+      `);
+      db.prepare("INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (2, ?)")
+        .run(new Date().toISOString());
+    });
+  }
 }
 
 /**
@@ -239,6 +259,14 @@ export function closeDefaultDb(): void {
     } finally {
       cache.__photoOverlaySqlite = undefined;
     }
+  }
+}
+
+/** Prevent re-linking bytes while a durable cleanup job may be deleting them. */
+export function assertNoPendingDriveCleanup(db: DatabaseSync, key: string, assetId?: string): void {
+  if (db.prepare("SELECT 1 FROM cleanup_jobs WHERE status = 'pending' AND (correlation_key = ? OR asset_id = ?)")
+    .get(key, assetId ?? null)) {
+    throw new PersistenceError("conflict", "Tệp đang được dọn khỏi Drive. Hãy thử lại sau.");
   }
 }
 

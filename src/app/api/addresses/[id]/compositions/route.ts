@@ -1,4 +1,5 @@
 import { connection, type NextRequest, NextResponse } from "next/server";
+import { authorizeApiRequest } from "@/lib/apiRouteAuth";
 import { apiErrorResponse, parseOptionalLimit } from "@/lib/apiResponse";
 import { PersistenceError } from "@/lib/persistenceErrors";
 import { getDefaultRepository } from "@/lib/persistenceRepository";
@@ -7,6 +8,8 @@ export async function GET(
   request: NextRequest,
   { params }: { params: Promise<{ id: string }> },
 ): Promise<NextResponse> {
+  const denied = authorizeApiRequest(request);
+  if (denied) return denied;
   try {
     await connection();
     const { id } = await params;

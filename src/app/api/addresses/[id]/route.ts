@@ -1,13 +1,16 @@
 import { connection, NextResponse } from "next/server";
+import { authorizeApiRequest } from "@/lib/apiRouteAuth";
 import { apiErrorResponse, readJsonBody } from "@/lib/apiResponse";
 import { PersistenceError } from "@/lib/persistenceErrors";
 import { getDefaultRepository } from "@/lib/persistenceRepository";
 import type { UpdateSavedAddressInput } from "@/types/persistence";
 
 export async function GET(
-  _request: Request,
+  request: Request,
   { params }: { params: Promise<{ id: string }> },
 ): Promise<NextResponse> {
+  const denied = authorizeApiRequest(request);
+  if (denied) return denied;
   try {
     await connection();
     const { id } = await params;
@@ -29,6 +32,8 @@ export async function PATCH(
   request: Request,
   { params }: { params: Promise<{ id: string }> },
 ): Promise<NextResponse> {
+  const denied = authorizeApiRequest(request);
+  if (denied) return denied;
   try {
     const { id } = await params;
     const body = await readJsonBody<UpdateSavedAddressInput>(request);

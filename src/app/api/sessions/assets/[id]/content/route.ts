@@ -1,4 +1,5 @@
 import { connection } from "next/server";
+import { authorizeApiRequest } from "@/lib/apiRouteAuth";
 import { apiErrorResponse } from "@/lib/apiResponse";
 import { PersistenceError } from "@/lib/persistenceErrors";
 import { getDriveAdapter } from "@/lib/persistenceRepository";
@@ -9,7 +10,9 @@ import type { AssetMetadata } from "@/types/session";
 
 type Context = { params: Promise<{ id: string }> };
 
-export async function GET(_request: Request, { params }: Context) {
+export async function GET(request: Request, { params }: Context) {
+  const denied = authorizeApiRequest(request);
+  if (denied) return denied;
   try {
     await connection();
     const { id } = await params;
@@ -28,6 +31,8 @@ export async function GET(_request: Request, { params }: Context) {
 }
 
 export async function PUT(request: Request, { params }: Context) {
+  const denied = authorizeApiRequest(request);
+  if (denied) return denied;
   try {
     const { id } = await params;
     const form = await request.formData().catch(() => null);

@@ -3,7 +3,7 @@ import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import type { AssetMetadata, AssetRecord, CreateSessionInput, EditRecord, FolderRecord, SessionPatch, SessionRecord } from "../types/session";
 import type { DriveAdapter } from "./driveAdapter";
 import { PersistenceError, toPersistenceError } from "./persistenceErrors";
-import { withTransaction } from "./sqliteDb";
+import { assertNoPendingDriveCleanup, withTransaction } from "./sqliteDb";
 
 type Row = Record<string, SQLOutputValue>;
 const now = () => new Date().toISOString();
@@ -20,7 +20,10 @@ function session(row: Row): SessionRecord {
 }
 
 // Share in-flight uploads across requests to the same single-user server process.
-const server = globalThis as typeof globalThis & { photoOverlaySessionUploads?: WeakMap<DatabaseSync, Map<string, Promise<void>>> };
+const server = globalThis as typeof globalThis & {
+  photoOverlaySessionUploads?: WeakMap<DatabaseSync, Map<string, Promise<void>>>;
+  photoOverlayCleanupDrains?: WeakMap<DatabaseSync, Promise<void>>;
+};
 
 export class SqliteSessionRepository {
   constructor(private readonly db: DatabaseSync) {}
@@ -44,42 +47,28 @@ export class SqliteSessionRepository {
   }
 
   updateSession(id: string, patch: SessionPatch): SessionRecord | undefined {
-    const existing = this.getSession(id);
-    if (!existing) return undefined;
-    const updated = { ...existing, ...patch, updatedAt: now() };
-    this.db.prepare(`UPDATE sessions SET name = ?, image_count = ?, settings_json = ?, excel_info_json = ?,
-      excel_asset_id = ?, updated_at = ? WHERE id = ?`).run(updated.name, updated.imageCount, encode(updated.settings),
-      encode(updated.excelInfo), updated.excelAssetId ?? null, updated.updatedAt, id);
-    return updated;
+    return withTransaction(this.db, () => {
+      const existing = this.getSession(id);
+      if (!existing) return undefined;
+      const updated = { ...existing, ...patch, updatedAt: now() };
+      this.db.prepare(`UPDATE sessions SET name = ?, image_count = ?, settings_json = ?, excel_info_json = ?,
+        excel_asset_id = ?, updated_at = ? WHERE id = ?`).run(updated.name, updated.imageCount, encode(updated.settings),
+        encode(updated.excelInfo), updated.excelAssetId ?? null, updated.updatedAt, id);
+      if (existing.excelAssetId && existing.excelAssetId !== updated.excelAssetId) this.enqueueOrphan(existing.excelAssetId);
+      return updated;
+    });
   }
 
   async deleteSession(id: string, drive: () => DriveAdapter): Promise<void> {
-    const existing = this.getSession(id);
-    if (!existing) return;
-    const assets = new Set(this.listEdits(id).map((edit) => edit.assetId));
-    if (existing.excelAssetId) assets.add(existing.excelAssetId);
-    // Keep migrated original photos (which are reusable independently in compositions).
-    const orphan = this.db.prepare(`SELECT drive_file_id FROM asset_mappings AS a
-      WHERE asset_id = ? AND photo_id IS NULL AND upload_state = 'completed'
-      AND NOT EXISTS (SELECT 1 FROM edits WHERE asset_id = a.asset_id AND session_id <> ?)
-      AND NOT EXISTS (SELECT 1 FROM sessions WHERE excel_asset_id = a.asset_id AND id <> ?)`);
-    const pending = [...assets].flatMap((assetId) => {
-      const row = orphan.get(assetId, id, id);
-      return row?.drive_file_id ? [{ assetId, driveFileId: String(row.drive_file_id) }] : [];
-    });
-    const adapter = pending.length ? drive() : null;
     withTransaction(this.db, () => {
+      const existing = this.getSession(id);
+      if (!existing) return;
+      const assets = new Set(this.listEdits(id).map((edit) => edit.assetId));
+      if (existing.excelAssetId) assets.add(existing.excelAssetId);
       this.db.prepare("DELETE FROM sessions WHERE id = ?").run(id);
-      const remove = this.db.prepare("DELETE FROM asset_mappings WHERE asset_id = ?");
-      for (const asset of pending) remove.run(asset.assetId);
+      for (const assetId of assets) this.enqueueOrphan(assetId);
     });
-    for (const asset of pending) {
-      try {
-        await adapter!.deleteOriginal(asset.driveFileId);
-      } catch (error) {
-        if (!(error instanceof PersistenceError && error.code === "remote_file_missing")) throw error;
-      }
-    }
+    await this.drainCleanupJobs(drive);
   }
 
   upsertEdit(edit: EditRecord): void {
@@ -100,7 +89,66 @@ export class SqliteSessionRepository {
   }
 
   deleteEdit(id: string, assetId: string): void {
-    this.db.prepare("DELETE FROM edits WHERE session_id = ? AND asset_id = ?").run(id, assetId);
+    withTransaction(this.db, () => {
+      const removed = this.db.prepare("DELETE FROM edits WHERE session_id = ? AND asset_id = ?").run(id, assetId);
+      if (removed.changes) this.enqueueOrphan(assetId);
+    });
+  }
+
+  private enqueueOrphan(assetId: string): void {
+    // A migrated image is a separately reusable OriginalPhoto, not a session-only file.
+    const row = this.db.prepare(`SELECT drive_file_id, correlation_key FROM asset_mappings
+      WHERE asset_id = ? AND photo_id IS NULL AND drive_file_id IS NOT NULL
+      AND NOT EXISTS (SELECT 1 FROM edits WHERE asset_id = ?)
+      AND NOT EXISTS (SELECT 1 FROM sessions WHERE excel_asset_id = ?)`).get(assetId, assetId, assetId);
+    if (!row) return;
+    this.db.prepare(`INSERT INTO cleanup_jobs (drive_file_id, asset_id, correlation_key, status)
+      VALUES (?, ?, ?, 'pending') ON CONFLICT(drive_file_id) DO UPDATE SET
+      status = 'pending', asset_id = excluded.asset_id, correlation_key = excluded.correlation_key`)
+      .run(row.drive_file_id, assetId, row.correlation_key);
+    // Retire the mapping atomically. A new edit/session can't link a retired asset,
+    // and upload entrypoints reject this correlation key until the Drive delete settles.
+    this.db.prepare("DELETE FROM asset_mappings WHERE asset_id = ?").run(assetId);
+  }
+
+  async drainCleanupJobs(drive: () => DriveAdapter): Promise<void> {
+    const drains = server.photoOverlayCleanupDrains ??= new WeakMap();
+    const ongoing = drains.get(this.db);
+    if (ongoing) return ongoing;
+    const draining = Promise.resolve().then(() => this.runCleanupJobs(drive));
+    drains.set(this.db, draining);
+    try { await draining; } finally { drains.delete(this.db); }
+  }
+
+  private async runCleanupJobs(drive: () => DriveAdapter): Promise<void> {
+    const referenced = this.db.prepare(`SELECT 1 FROM original_photos
+      WHERE drive_file_id = ? OR correlation_key = ?
+      UNION ALL SELECT 1 FROM asset_mappings AS a
+      WHERE (a.drive_file_id = ? OR a.correlation_key = ?) AND (
+        a.photo_id IS NOT NULL OR EXISTS (SELECT 1 FROM edits WHERE asset_id = a.asset_id)
+        OR EXISTS (SELECT 1 FROM sessions WHERE excel_asset_id = a.asset_id)
+      ) LIMIT 1`);
+    const attempt = this.db.prepare("UPDATE cleanup_jobs SET attempts = attempts + 1 WHERE drive_file_id = ?");
+    const complete = this.db.prepare("UPDATE cleanup_jobs SET status = 'completed', last_error = NULL WHERE drive_file_id = ?");
+    const failure = this.db.prepare("UPDATE cleanup_jobs SET last_error = ? WHERE drive_file_id = ?");
+    let adapter: DriveAdapter | undefined;
+    for (const row of this.db.prepare("SELECT drive_file_id, correlation_key FROM cleanup_jobs WHERE status = 'pending' ORDER BY rowid").all()) {
+      const id = String(row.drive_file_id);
+      const key = String(row.correlation_key);
+      if (referenced.get(id, key, id, key)) continue;
+      attempt.run(id);
+      try {
+        adapter ??= drive();
+        await adapter.deleteOriginal(id);
+      } catch (error) {
+        const typed = toPersistenceError(error, "transient_network", "dọn tệp phiên trên Drive");
+        if (typed.code !== "remote_file_missing") {
+          failure.run(`${typed.code}: ${typed.message}`, id);
+          continue;
+        }
+      }
+      complete.run(id);
+    }
   }
 
   upsertFolder(folder: FolderRecord): void {
@@ -135,6 +183,7 @@ export class SqliteSessionRepository {
 
   private async uploadAsset(asset: AssetRecord, key: string, drive: DriveAdapter): Promise<void> {
     const { assetId } = asset;
+    assertNoPendingDriveCleanup(this.db, key, assetId);
     this.db.prepare(`INSERT INTO asset_mappings (asset_id, kind, file_name, mime_type, size_bytes,
       width, height, upload_state, correlation_key, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)
       ON CONFLICT(asset_id) DO NOTHING`).run(assetId, asset.kind, asset.fileName, asset.mimeType, asset.size,

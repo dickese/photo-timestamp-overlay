@@ -9,6 +9,7 @@
  * 2. `verifyMigration()` — verifies record counts, FK integrity, metadata parity,
  *    orphan detection, and Drive readability. Never performs automatic cutover.
  */
+import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import type { IndexedDbMigrationSnapshot } from "./legacySessionSnapshot";
 import type {
@@ -18,12 +19,175 @@ import type {
   PersistenceErrorCode,
 } from "../types/persistence";
 import type { DriveAdapter } from "./driveAdapter";
-import { isPersistenceError, toPersistenceError } from "./persistenceErrors";
+import { isPersistenceError, PersistenceError, toPersistenceError } from "./persistenceErrors";
 import { PersistenceRepository } from "./persistenceRepository";
-import { withTransaction } from "./sqliteDb";
+import { assertNoPendingDriveCleanup, withTransaction } from "./sqliteDb";
 
 export function migrationCorrelationKeyForAsset(assetId: string): string {
   return `idb-asset:${assetId}`;
+}
+
+export const LEGACY_MIGRATION_STATE_KEY = "legacy_idb_migration_state";
+
+/**
+ * Durable migration ownership/state marker stored in `app_settings`.
+ *
+ * - `status: "in_progress"` means the legacy IndexedDB snapshot is still
+ *   authoritative (verification has not passed yet), so retries may synchronise
+ *   rows that this migration itself created/owns.
+ * - `status: "verified"` means verification passed for `verifiedSnapshotHash`
+ *   and the browser is allowed to attempt cutover. The legacy snapshot is still
+ *   authoritative (the browser may still fail its locked read-side recheck and
+ *   keep IndexedDB), so a retry with changed data may still synchronise owned
+ *   rows.
+ * - `status: "finalized"` is the irreversible cutover acknowledgement written
+ *   only after the browser's locked read-side recheck succeeds and immediately
+ *   before destructive local deletion. Migration-owned rows are now active
+ *   backend data and must never be overwritten by stale or differing retries.
+ */
+export interface LegacyMigrationState {
+  version: 1;
+  status: "in_progress" | "verified" | "finalized";
+  verifiedSnapshotHash: string | null;
+  owned: {
+    sessions: string[];
+    folders: string[];
+    edits: string[];
+    assets: string[];
+  };
+}
+
+interface MigrationOwnership {
+  sessions: Set<string>;
+  folders: Set<string>;
+  edits: Set<string>;
+  assets: Set<string>;
+}
+
+function pairKey(first: string, second: string | number): string {
+  return JSON.stringify([first, second]);
+}
+
+function stringArray(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === "string") : [];
+}
+
+function emptyMigrationState(): LegacyMigrationState {
+  return {
+    version: 1,
+    status: "in_progress",
+    verifiedSnapshotHash: null,
+    owned: { sessions: [], folders: [], edits: [], assets: [] },
+  };
+}
+
+function readMigrationState(db: DatabaseSync): LegacyMigrationState {
+  try {
+    const row = db
+      .prepare("SELECT value FROM app_settings WHERE key = ?")
+      .get(LEGACY_MIGRATION_STATE_KEY) as { value?: unknown } | undefined;
+    if (!row || typeof row.value !== "string") return emptyMigrationState();
+    const parsed = JSON.parse(row.value) as Partial<LegacyMigrationState> | null;
+    if (!parsed || typeof parsed !== "object") return emptyMigrationState();
+    const owned = (parsed.owned ?? {}) as Partial<LegacyMigrationState["owned"]>;
+    const verifiedSnapshotHash =
+      typeof parsed.verifiedSnapshotHash === "string" && parsed.verifiedSnapshotHash.length > 0
+        ? parsed.verifiedSnapshotHash
+        : null;
+    const status =
+      (parsed.status === "verified" || parsed.status === "finalized") && verifiedSnapshotHash
+        ? parsed.status
+        : "in_progress";
+    return {
+      version: 1,
+      status,
+      verifiedSnapshotHash,
+      owned: {
+        sessions: stringArray(owned.sessions),
+        folders: stringArray(owned.folders),
+        edits: stringArray(owned.edits),
+        assets: stringArray(owned.assets),
+      },
+    };
+  } catch {
+    // A missing/corrupt marker must never be treated as permission to overwrite data.
+    return emptyMigrationState();
+  }
+}
+
+function saveMigrationState(db: DatabaseSync, state: LegacyMigrationState): void {
+  const normalized: LegacyMigrationState = {
+    version: 1,
+    status:
+      (state.status === "verified" || state.status === "finalized") && state.verifiedSnapshotHash
+        ? state.status
+        : "in_progress",
+    verifiedSnapshotHash: state.verifiedSnapshotHash,
+    owned: {
+      sessions: [...new Set(state.owned.sessions)].sort(),
+      folders: [...new Set(state.owned.folders)].sort(),
+      edits: [...new Set(state.owned.edits)].sort(),
+      assets: [...new Set(state.owned.assets)].sort(),
+    },
+  };
+  db.prepare(
+    `INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+  ).run(LEGACY_MIGRATION_STATE_KEY, JSON.stringify(normalized), nowIso());
+}
+
+/**
+ * Deterministic metadata fingerprint of a legacy snapshot (Blob content is
+ * represented by the immutable metadata fields validated at import time).
+ */
+export function migrationSnapshotHash(snapshot: IndexedDbMigrationSnapshot): string {
+  const canonical = {
+    sessions: [...snapshot.sessions]
+      .map((session) => ({
+        id: session.id,
+        name: session.name,
+        kind: session.kind,
+        createdAt: session.createdAt,
+        updatedAt: session.updatedAt,
+        imageCount: session.imageCount,
+        settings: session.settings ?? null,
+        excelInfo: session.excelInfo ?? null,
+        excelAssetId: session.excelAssetId ?? null,
+      }))
+      .sort((a, b) => a.id.localeCompare(b.id)),
+    assets: [...snapshot.assets]
+      .map((asset) => ({
+        assetId: asset.assetId,
+        kind: asset.kind,
+        fileName: asset.fileName,
+        mimeType: asset.mimeType,
+        size: asset.size,
+        width: asset.width,
+        height: asset.height,
+        createdAt: asset.createdAt,
+      }))
+      .sort((a, b) => a.assetId.localeCompare(b.assetId)),
+    edits: [...snapshot.edits]
+      .map((edit) => ({
+        sessionId: edit.sessionId,
+        assetId: edit.assetId,
+        order: edit.order,
+        folderNumber: edit.folderNumber,
+        timestampValue: edit.timestampValue,
+        addressLines: edit.addressLines,
+      }))
+      .sort((a, b) => pairKey(a.sessionId, a.assetId).localeCompare(pairKey(b.sessionId, b.assetId))),
+    folders: [...snapshot.folders]
+      .map((folder) => ({
+        sessionId: folder.sessionId,
+        folderNumber: folder.folderNumber,
+        label: folder.label,
+        addressLines: folder.addressLines,
+        missingAddress: folder.missingAddress,
+      }))
+      .sort((a, b) => pairKey(a.sessionId, a.folderNumber).localeCompare(pairKey(b.sessionId, b.folderNumber))),
+  };
+  return createHash("sha256").update(JSON.stringify(canonical)).digest("hex");
 }
 
 async function blobToUint8Array(blob: Blob): Promise<Uint8Array> {
@@ -39,7 +203,16 @@ function nowIso(): string {
  * Idempotent, resumable migration from a snapshot into SQLite + Drive.
  *
  * - Metadata (`sessions`, `folders`, `edits`, `asset_mappings`, `original_photos`)
- *   are inserted preserving source IDs. A retry never overwrites newer edits.
+ *   preserves source IDs. Before final cutover the legacy IndexedDB snapshot remains
+ *   authoritative, so a retry with a changed snapshot synchronises only rows
+ *   durably owned by this migration (tracked in `app_settings`). Pre-existing or
+ *   active backend rows are never overwritten. Server verification success alone
+ *   (`status: "verified"`) does NOT lock rows: the browser may still fail its
+ *   read-side recheck and keep IndexedDB, so a changed re-submit must be allowed.
+ * - Only after the browser explicitly finalizes/acknowledges cutover
+ *   (`status: "finalized"`) are migrated rows active backend data: a retry with a
+ *   different snapshot is rejected with `conflict`, while an identical retry
+ *   stays read-only idempotent.
  * - Asset Blobs are never written to SQLite; bytes go solely to `drive`.
  * - If uploading asset N fails, assets 1..N-1 remain `completed` and asset N is
  *   marked `failed` with its error code/message so the next run resumes cleanly
@@ -61,112 +234,366 @@ export async function migrateSnapshotToSqliteAndDrive(
     assetsFailed: [],
   };
 
-  // Phase 1: import metadata inside one transaction (never reads/writes Blobs).
-  withTransaction(db, () => {
-    const insertSession = db.prepare(`
-      INSERT INTO sessions (
-        id, name, kind, created_at, updated_at, image_count,
-        settings_json, excel_info_json, excel_asset_id
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(id) DO NOTHING
-    `);
-    for (const s of snapshot.sessions) {
-      const result = insertSession.run(
-        s.id,
-        s.name,
-        s.kind,
-        s.createdAt,
-        s.updatedAt,
-        s.imageCount,
-        s.settings ? JSON.stringify(s.settings) : null,
-        s.excelInfo ? JSON.stringify(s.excelInfo) : null,
-        s.excelAssetId ?? null,
-      );
-      summary.sessionsImported += Number(result.changes);
-    }
+  const snapshotHash = migrationSnapshotHash(snapshot);
+  const storedState = readMigrationState(db);
+  const finalizedHash = storedState.status === "finalized" ? storedState.verifiedSnapshotHash : null;
+  const locked = finalizedHash !== null;
+  if (locked && finalizedHash !== snapshotHash) {
+    throw new PersistenceError(
+      "conflict",
+      "Chuyển đổi đã hoàn tất cho bản dữ liệu cũ khác. Dữ liệu hiện tại được giữ nguyên.",
+    );
+  }
 
-    const insertFolder = db.prepare(`
-      INSERT INTO folders (
-        session_id, folder_number, label, address_lines_json, missing_address
-      ) VALUES (?, ?, ?, ?, ?)
-      ON CONFLICT(session_id, folder_number) DO NOTHING
-    `);
-    for (const f of snapshot.folders) {
-      const result = insertFolder.run(
-        f.sessionId,
-        f.folderNumber,
-        f.label,
-        JSON.stringify(f.addressLines),
-        f.missingAddress ? 1 : 0,
-      );
-      summary.foldersImported += Number(result.changes);
-    }
+  const owned: MigrationOwnership = {
+    sessions: new Set(storedState.owned.sessions),
+    folders: new Set(storedState.owned.folders),
+    edits: new Set(storedState.owned.edits),
+    assets: new Set(storedState.owned.assets),
+  };
 
-    const insertEdit = db.prepare(`
-      INSERT INTO edits (
-        session_id, asset_id, item_order, folder_number, timestamp_value, address_lines_json
-      ) VALUES (?, ?, ?, ?, ?, ?)
-      ON CONFLICT(session_id, asset_id) DO NOTHING
-    `);
-    for (const e of snapshot.edits) {
-      const result = insertEdit.run(
-        e.sessionId,
-        e.assetId,
-        e.order,
-        e.folderNumber,
-        e.timestampValue,
-        JSON.stringify(e.addressLines),
-      );
-      summary.editsImported += Number(result.changes);
-    }
+  // Phase 1: import/synchronise metadata inside one transaction (never reads/writes Blobs).
+  // Only after explicit finalization (`locked`) metadata is frozen so active backend data
+  // cannot be overwritten or resurrected by a stale retry of the finalized snapshot.
+  if (!locked) {
+    withTransaction(db, () => {
+      const snapshotSessionIds = new Set<string>();
+      const sessionRow = db.prepare("SELECT * FROM sessions WHERE id = ?");
+      const insertSession = db.prepare(`
+        INSERT INTO sessions (
+          id, name, kind, created_at, updated_at, image_count,
+          settings_json, excel_info_json, excel_asset_id
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO NOTHING
+      `);
+      const updateSession = db.prepare(`
+        UPDATE sessions
+        SET name = ?, kind = ?, created_at = ?, updated_at = ?, image_count = ?,
+            settings_json = ?, excel_info_json = ?, excel_asset_id = ?
+        WHERE id = ?
+      `);
 
-    const upsertAssetMap = db.prepare(`
-      INSERT INTO asset_mappings (
-        asset_id, photo_id, drive_file_id, kind, file_name, mime_type,
-        size_bytes, width, height, upload_state, correlation_key,
-        last_error_code, last_error_message, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(asset_id) DO NOTHING
-    `);
-
-    for (const asset of snapshot.assets) {
-      const correlationKey = migrationCorrelationKeyForAsset(asset.assetId);
-      let photoId: string | null = null;
-      if (asset.kind === "image") {
-        const { photo } = repo.getOrCreateOriginalPhoto({
-          id: asset.assetId,
-          mimeType: asset.mimeType,
-          sizeBytes: asset.size,
-          width: asset.width,
-          height: asset.height,
-          correlationKey,
-          uploadState: "pending",
-        });
-        photoId = photo.id;
+      for (const s of snapshot.sessions) {
+        snapshotSessionIds.add(s.id);
+        const settingsJson = s.settings ? JSON.stringify(s.settings) : null;
+        const excelInfoJson = s.excelInfo ? JSON.stringify(s.excelInfo) : null;
+        const excelAssetId = s.excelAssetId ?? null;
+        const existing = sessionRow.get(s.id) as
+          | {
+              id: string;
+              name: string;
+              kind: string;
+              created_at: string;
+              updated_at: string;
+              image_count: number;
+              settings_json: string | null;
+              excel_info_json: string | null;
+              excel_asset_id: string | null;
+            }
+          | undefined;
+        if (!existing) {
+          const result = insertSession.run(
+            s.id,
+            s.name,
+            s.kind,
+            s.createdAt,
+            s.updatedAt,
+            s.imageCount,
+            settingsJson,
+            excelInfoJson,
+            excelAssetId,
+          );
+          if (Number(result.changes) > 0) {
+            owned.sessions.add(s.id);
+            summary.sessionsImported += Number(result.changes);
+          }
+        } else if (owned.sessions.has(s.id)) {
+          // Retry before cutover: the legacy snapshot is authoritative for rows
+          // this migration created, so converge them to the latest snapshot.
+          if (
+            existing.name !== s.name ||
+            existing.kind !== s.kind ||
+            existing.created_at !== s.createdAt ||
+            existing.updated_at !== s.updatedAt ||
+            Number(existing.image_count) !== s.imageCount ||
+            existing.settings_json !== settingsJson ||
+            existing.excel_info_json !== excelInfoJson ||
+            existing.excel_asset_id !== excelAssetId
+          ) {
+            updateSession.run(
+              s.name,
+              s.kind,
+              s.createdAt,
+              s.updatedAt,
+              s.imageCount,
+              settingsJson,
+              excelInfoJson,
+              excelAssetId,
+              s.id,
+            );
+          }
+        }
+        // Existing row not owned by this migration: unrelated/active backend data, leave untouched.
       }
 
-      const result = upsertAssetMap.run(
-        asset.assetId,
-        photoId,
-        null,
-        asset.kind,
-        asset.fileName,
-        asset.mimeType,
-        asset.size,
-        asset.width,
-        asset.height,
-        "pending",
-        correlationKey,
-        null,
-        null,
-        asset.createdAt,
-        nowIso(),
-      );
-      if (Number(result.changes) > 0) {
-        summary.assetsImported++;
+      const folderRow = db.prepare("SELECT * FROM folders WHERE session_id = ? AND folder_number = ?");
+      const insertFolder = db.prepare(`
+        INSERT INTO folders (
+          session_id, folder_number, label, address_lines_json, missing_address
+        ) VALUES (?, ?, ?, ?, ?)
+      `);
+      const updateFolder = db.prepare(`
+        UPDATE folders SET label = ?, address_lines_json = ?, missing_address = ?
+        WHERE session_id = ? AND folder_number = ?
+      `);
+      const snapshotFolderKeys = new Set<string>();
+      for (const f of snapshot.folders) {
+        const key = pairKey(f.sessionId, f.folderNumber);
+        snapshotFolderKeys.add(key);
+        if (!owned.sessions.has(f.sessionId)) continue;
+        const addressJson = JSON.stringify(f.addressLines);
+        const missing = f.missingAddress ? 1 : 0;
+        const existing = folderRow.get(f.sessionId, f.folderNumber) as
+          | { label: string; address_lines_json: string; missing_address: number }
+          | undefined;
+        if (!existing) {
+          insertFolder.run(f.sessionId, f.folderNumber, f.label, addressJson, missing);
+          owned.folders.add(key);
+          summary.foldersImported++;
+        } else if (owned.folders.has(key)) {
+          if (
+            existing.label !== f.label ||
+            existing.address_lines_json !== addressJson ||
+            Number(existing.missing_address) !== missing
+          ) {
+            updateFolder.run(f.label, addressJson, missing, f.sessionId, f.folderNumber);
+          }
+        }
+        // Existing row not owned by this migration: leave untouched.
       }
-    }
-  });
+      for (const key of [...owned.folders]) {
+        if (snapshotFolderKeys.has(key)) continue;
+        const [sessionId, folderNumber] = JSON.parse(key) as [string, number];
+        db.prepare("DELETE FROM folders WHERE session_id = ? AND folder_number = ?").run(sessionId, folderNumber);
+        owned.folders.delete(key);
+      }
+
+      const editRow = db.prepare("SELECT * FROM edits WHERE session_id = ? AND asset_id = ?");
+      const insertEdit = db.prepare(`
+        INSERT INTO edits (
+          session_id, asset_id, item_order, folder_number, timestamp_value, address_lines_json
+        ) VALUES (?, ?, ?, ?, ?, ?)
+      `);
+      const updateEdit = db.prepare(`
+        UPDATE edits
+        SET item_order = ?, folder_number = ?, timestamp_value = ?, address_lines_json = ?
+        WHERE session_id = ? AND asset_id = ?
+      `);
+      const snapshotEditKeys = new Set<string>();
+      for (const e of snapshot.edits) {
+        const key = pairKey(e.sessionId, e.assetId);
+        snapshotEditKeys.add(key);
+        if (!owned.sessions.has(e.sessionId)) continue;
+        const addressJson = JSON.stringify(e.addressLines);
+        const existing = editRow.get(e.sessionId, e.assetId) as
+          | { item_order: number; folder_number: number | null; timestamp_value: string; address_lines_json: string }
+          | undefined;
+        if (!existing) {
+          insertEdit.run(
+            e.sessionId,
+            e.assetId,
+            e.order,
+            e.folderNumber,
+            e.timestampValue,
+            addressJson,
+          );
+          owned.edits.add(key);
+          summary.editsImported++;
+        } else if (owned.edits.has(key)) {
+          if (
+            Number(existing.item_order) !== e.order ||
+            (existing.folder_number === null ? null : Number(existing.folder_number)) !== e.folderNumber ||
+            existing.timestamp_value !== e.timestampValue ||
+            existing.address_lines_json !== addressJson
+          ) {
+            updateEdit.run(
+              e.order,
+              e.folderNumber,
+              e.timestampValue,
+              addressJson,
+              e.sessionId,
+              e.assetId,
+            );
+          }
+        }
+        // Existing row not owned by this migration: leave untouched.
+      }
+      for (const key of [...owned.edits]) {
+        if (snapshotEditKeys.has(key)) continue;
+        const [sessionId, assetId] = JSON.parse(key) as [string, string];
+        db.prepare("DELETE FROM edits WHERE session_id = ? AND asset_id = ?").run(sessionId, assetId);
+        owned.edits.delete(key);
+      }
+
+      // Remove migration-owned sessions no longer present in the legacy snapshot.
+      // Keep a session if it now contains unrelated child rows added outside migration.
+      for (const sessionId of [...owned.sessions]) {
+        if (snapshotSessionIds.has(sessionId)) continue;
+        const leftoverFolders = db
+          .prepare("SELECT folder_number FROM folders WHERE session_id = ?")
+          .all(sessionId)
+          .map((row) => Number(row.folder_number));
+        const leftoverEdits = db
+          .prepare("SELECT asset_id FROM edits WHERE session_id = ?")
+          .all(sessionId)
+          .map((row) => String(row.asset_id));
+        const hasUnownedChildren =
+          leftoverFolders.some((number) => !owned.folders.has(pairKey(sessionId, number))) ||
+          leftoverEdits.some((assetId) => !owned.edits.has(pairKey(sessionId, assetId)));
+        if (hasUnownedChildren) continue;
+        db.prepare("DELETE FROM sessions WHERE id = ?").run(sessionId);
+        owned.sessions.delete(sessionId);
+      }
+
+      const upsertAssetMap = db.prepare(`
+        INSERT INTO asset_mappings (
+          asset_id, photo_id, drive_file_id, kind, file_name, mime_type,
+          size_bytes, width, height, upload_state, correlation_key,
+          last_error_code, last_error_message, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(asset_id) DO NOTHING
+      `);
+      const assetMapRow = db.prepare("SELECT * FROM asset_mappings WHERE asset_id = ?");
+      const updateAssetMap = db.prepare(`
+        UPDATE asset_mappings
+        SET kind = ?, file_name = ?, mime_type = ?, size_bytes = ?, width = ?, height = ?,
+            created_at = ?, updated_at = ?
+        WHERE asset_id = ? AND correlation_key = ?
+      `);
+
+      for (const asset of snapshot.assets) {
+        const correlationKey = migrationCorrelationKeyForAsset(asset.assetId);
+        // Never create/refresh/re-link migration metadata while durable Drive cleanup
+        // for this asset/correlation key is still pending (covers Excel direct uploads).
+        assertNoPendingDriveCleanup(db, correlationKey, asset.assetId);
+        const existing = assetMapRow.get(asset.assetId) as
+          | {
+              asset_id: string;
+              photo_id: string | null;
+              kind: string;
+              file_name: string;
+              mime_type: string;
+              size_bytes: number;
+              width: number;
+              height: number;
+              created_at: string;
+              correlation_key: string;
+            }
+          | undefined;
+
+        if (!existing) {
+          let photoId: string | null = null;
+          if (asset.kind === "image") {
+            const existingPhoto = repo.getOriginalPhotoByCorrelationKey(correlationKey);
+            if (!existingPhoto) {
+              // Never overwrite an unrelated photo that happens to use the same id.
+              if (repo.getOriginalPhotoById(asset.assetId)) continue;
+              const { photo } = repo.getOrCreateOriginalPhoto({
+                id: asset.assetId,
+                mimeType: asset.mimeType,
+                sizeBytes: asset.size,
+                width: asset.width,
+                height: asset.height,
+                correlationKey,
+                uploadState: "pending",
+              });
+              photoId = photo.id;
+            } else {
+              photoId = existingPhoto.id;
+            }
+          }
+
+          const result = upsertAssetMap.run(
+            asset.assetId,
+            photoId,
+            null,
+            asset.kind,
+            asset.fileName,
+            asset.mimeType,
+            asset.size,
+            asset.width,
+            asset.height,
+            "pending",
+            correlationKey,
+            null,
+            null,
+            asset.createdAt,
+            nowIso(),
+          );
+          if (Number(result.changes) > 0) {
+            owned.assets.add(asset.assetId);
+            summary.assetsImported++;
+          }
+        } else if (existing.correlation_key === correlationKey) {
+          // Migration-owned asset mapping (identified durably by its correlation key).
+          owned.assets.add(asset.assetId);
+          const now = nowIso();
+          if (
+            existing.kind !== asset.kind ||
+            existing.file_name !== asset.fileName ||
+            existing.mime_type !== asset.mimeType ||
+            Number(existing.size_bytes) !== asset.size ||
+            Number(existing.width) !== asset.width ||
+            Number(existing.height) !== asset.height ||
+            existing.created_at !== asset.createdAt
+          ) {
+            updateAssetMap.run(
+              asset.kind,
+              asset.fileName,
+              asset.mimeType,
+              asset.size,
+              asset.width,
+              asset.height,
+              asset.createdAt,
+              now,
+              asset.assetId,
+              correlationKey,
+            );
+          }
+          if (asset.kind === "image" && existing.photo_id) {
+            const photo = repo.getOriginalPhotoById(String(existing.photo_id));
+            if (
+              photo &&
+              photo.correlationKey === correlationKey &&
+              (photo.mimeType !== asset.mimeType ||
+                photo.sizeBytes !== asset.size ||
+                photo.width !== asset.width ||
+                photo.height !== asset.height)
+            ) {
+              db.prepare(
+                `UPDATE original_photos
+                 SET mime_type = ?, size_bytes = ?, width = ?, height = ?, updated_at = ?
+                 WHERE id = ? AND correlation_key = ?`,
+              ).run(asset.mimeType, asset.size, asset.width, asset.height, now, photo.id, correlationKey);
+            }
+          }
+        }
+        // Existing row not owned by this migration: leave untouched.
+      }
+
+      saveMigrationState(db, {
+        version: 1,
+        status: "in_progress",
+        verifiedSnapshotHash: null,
+        owned: {
+          sessions: [...owned.sessions],
+          folders: [...owned.folders],
+          edits: [...owned.edits],
+          assets: [...owned.assets],
+        },
+      });
+    });
+  }
 
   // Phase 2: upload original asset bytes to Drive (resumable, idempotent per asset).
   for (const asset of snapshot.assets) {
@@ -185,11 +612,18 @@ export async function migrateSnapshotToSqliteAndDrive(
       | undefined;
 
     if (!mapRow) continue;
+    // Only touch mappings owned by this migration; unrelated active rows stay untouched.
+    if (!owned.assets.has(asset.assetId) || mapRow.correlation_key !== migrationCorrelationKeyForAsset(asset.assetId)) {
+      continue;
+    }
 
     if (mapRow.upload_state === "completed" && mapRow.drive_file_id) {
       summary.assetsSkippedAlreadyUploaded++;
       continue;
     }
+
+    // Finalized/cut-over rows are frozen: never upload or mutate after finalization.
+    if (locked) continue;
 
     const bytes = await blobToUint8Array(asset.blob);
 
@@ -212,8 +646,8 @@ export async function migrateSnapshotToSqliteAndDrive(
           `UPDATE asset_mappings
            SET photo_id = ?, drive_file_id = ?, upload_state = ?,
                last_error_code = NULL, last_error_message = NULL, updated_at = ?
-           WHERE asset_id = ?`,
-        ).run(photo.id, photo.driveFileId, "completed", nowIso(), asset.assetId);
+           WHERE asset_id = ? AND correlation_key = ?`,
+        ).run(photo.id, photo.driveFileId, "completed", nowIso(), asset.assetId, mapRow.correlation_key);
 
         if (uploaded) summary.assetsUploaded++;
         else summary.assetsSkippedAlreadyUploaded++;
@@ -240,8 +674,8 @@ export async function migrateSnapshotToSqliteAndDrive(
           `UPDATE asset_mappings
            SET drive_file_id = ?, upload_state = 'completed',
                last_error_code = NULL, last_error_message = NULL, updated_at = ?
-           WHERE asset_id = ?`,
-        ).run(driveFileId, nowIso(), asset.assetId);
+           WHERE asset_id = ? AND correlation_key = ?`,
+        ).run(driveFileId, nowIso(), asset.assetId, mapRow.correlation_key);
 
         if (uploaded) summary.assetsUploaded++;
         else summary.assetsSkippedAlreadyUploaded++;
@@ -258,13 +692,14 @@ export async function migrateSnapshotToSqliteAndDrive(
       db.prepare(
         `UPDATE asset_mappings
          SET upload_state = ?, last_error_code = ?, last_error_message = ?, updated_at = ?
-         WHERE asset_id = ?`,
+         WHERE asset_id = ? AND correlation_key = ?`,
       ).run(
         code === "remote_file_missing" ? "missing_remote" : "failed",
         code,
         typed.message,
         nowIso(),
         asset.assetId,
+        mapRow.correlation_key,
       );
       summary.assetsFailed.push({
         assetId: asset.assetId,
@@ -275,6 +710,34 @@ export async function migrateSnapshotToSqliteAndDrive(
   }
 
   return summary;
+}
+
+/**
+ * Irreversible cutover acknowledgement, called by the browser only after its
+ * locked read-side recheck succeeded and immediately before destructive local
+ * deletion of the legacy IndexedDB database. Once finalized, migrated rows are
+ * active backend data and stale snapshots can no longer overwrite them.
+ */
+export function finalizeMigrationCutover(
+  snapshotHash: string,
+  db: DatabaseSync,
+): LegacyMigrationState {
+  const state = readMigrationState(db);
+  if (state.status === "finalized" && state.verifiedSnapshotHash === snapshotHash) {
+    return state;
+  }
+  if (state.status !== "verified" || state.verifiedSnapshotHash !== snapshotHash) {
+    throw new PersistenceError(
+      "conflict",
+      "Chỉ có thể hoàn tất chuyển đổi sau khi xác minh đúng bản dữ liệu phiên cũ.",
+    );
+  }
+  saveMigrationState(db, {
+    ...state,
+    status: "finalized",
+    verifiedSnapshotHash: snapshotHash,
+  });
+  return readMigrationState(db);
 }
 
 function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
@@ -295,6 +758,28 @@ export async function verifyMigration(
   drive: DriveAdapter,
 ): Promise<MigrationVerifyResult> {
   const issues: MigrationVerifyIssue[] = [];
+  const snapshotHash = migrationSnapshotHash(snapshot);
+  const storedState = readMigrationState(db);
+  let metadataMismatches = 0;
+  let checkedDriveFiles = 0;
+  let readableDriveFiles = 0;
+
+  // Cutover guard: only after explicit finalization is the migrated data active
+  // backend data that a different legacy snapshot must not be cleared against.
+  // A merely verified-but-not-finalized snapshot may still change while IndexedDB
+  // remains alive (read-side recheck failure), so that retry is allowed.
+  if (
+    storedState.status === "finalized" &&
+    storedState.verifiedSnapshotHash &&
+    storedState.verifiedSnapshotHash !== snapshotHash
+  ) {
+    metadataMismatches++;
+    issues.push({
+      category: "metadata",
+      message: "Chuyển đổi đã hoàn tất cho bản dữ liệu cũ khác; giữ nguyên dữ liệu hiện tại.",
+    });
+  }
+
   // Scope counts to this browser snapshot; other browsers may already use this SQLite DB.
   const sessionById = db.prepare("SELECT * FROM sessions WHERE id = ?");
   const folderById = db.prepare("SELECT * FROM folders WHERE session_id = ? AND folder_number = ?");
@@ -377,10 +862,6 @@ export async function verifyMigration(
   }
 
   // Check metadata integrity + Drive readability for every source asset.
-  let metadataMismatches = 0;
-  let checkedDriveFiles = 0;
-  let readableDriveFiles = 0;
-
   function mismatch(id: string, message: string) {
     metadataMismatches++;
     issues.push({ category: "metadata", id, message });
@@ -550,6 +1031,20 @@ export async function verifyMigration(
   }
 
   const ok = issues.length === 0;
+  if (ok) {
+    // Record "verified" (cutover-ready, still reversible) for this snapshot.
+    // Never downgrade a matching "finalized" marker written by the cutover ack.
+    const current = readMigrationState(db);
+    const alreadyVerified = current.verifiedSnapshotHash === snapshotHash &&
+      (current.status === "verified" || current.status === "finalized");
+    if (!alreadyVerified) {
+      saveMigrationState(db, {
+        ...current,
+        status: "verified",
+        verifiedSnapshotHash: snapshotHash,
+      });
+    }
+  }
   return {
     ok,
     counts,

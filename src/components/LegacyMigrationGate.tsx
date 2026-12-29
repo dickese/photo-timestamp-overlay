@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useState, type ReactNode } from "react";
-import { apiJson } from "@/lib/clientApi";
+import { apiJson, jsonRequest } from "@/lib/clientApi";
 import { deleteVerifiedLegacyDatabase, hasLegacySessionDatabase, readIndexedDbSnapshot } from "@/lib/legacySessionSnapshot";
 import { PersistenceError } from "@/lib/persistenceErrors";
 import type { MigrationVerifyResult } from "@/types/persistence";
@@ -40,11 +40,26 @@ export default function LegacyMigrationGate({ children }: { children: ReactNode 
       });
       body.set("snapshot", JSON.stringify({ ...snapshot, assets }));
       setProgress("Đang nhập SQLite, tải tệp lên Drive và xác minh…");
-      const { verification } = await apiJson<{ verification: MigrationVerifyResult }>("/api/migration/import", { method: "POST", body });
+      const { verification, snapshotHash } = await apiJson<{ verification: MigrationVerifyResult; snapshotHash?: string }>(
+        "/api/migration/import",
+        { method: "POST", body },
+      );
       if (!verification?.ok || !verification.cutoverReady) throw new PersistenceError("migration_verification_failed", "Máy chủ chưa xác nhận xác minh thành công.");
+      if (!snapshotHash) throw new PersistenceError("migration_verification_failed", "Máy chủ chưa trả về mã xác nhận bản dữ liệu cũ.");
       verified = true;
       setProgress("Đã xác minh; đang dọn kho dữ liệu cũ…");
-      await deleteVerifiedLegacyDatabase(snapshot, () => setProgress("Đã xác minh. Đóng các tab ứng dụng cũ để hoàn tất chuyển đổi."));
+      await deleteVerifiedLegacyDatabase(
+        snapshot,
+        () => setProgress("Đã xác minh. Đóng các tab ứng dụng cũ để hoàn tất chuyển đổi."),
+        globalThis.indexedDB,
+        {
+          // Runs after the locked read-side recheck succeeds and before destructive
+          // local deletion; the server only then treats migrated rows as final data.
+          beforeDelete: async () => {
+            await apiJson("/api/migration/import", jsonRequest("POST", { mode: "finalize", snapshotHash }));
+          },
+        },
+      );
       setProgress(`Đã chuyển ${verification.counts.source.sessions} phiên và ${verification.readableDriveFiles} tệp. Ứng dụng đang dùng SQLite và Drive.`);
       setState("ready");
     } catch (cause) {

@@ -1,4 +1,17 @@
+import { Suspense } from "react";
+import { connection } from "next/server";
+import AccessGate from "@/components/AccessGate";
 import OverlayEditor from "@/components/OverlayEditor";
+import { isAuthRequired } from "@/lib/apiAuth";
+
+async function EditorGate() {
+  await connection();
+  return (
+    <AccessGate authRequired={isAuthRequired()}>
+      <OverlayEditor />
+    </AccessGate>
+  );
+}
 
 export default function Home() {
   return (
@@ -43,7 +56,18 @@ export default function Home() {
           </dl>
         </header>
 
-        <OverlayEditor />
+        <Suspense
+          fallback={
+            <p
+              role="status"
+              className="rounded-3xl border border-stone-200 bg-white p-5 text-sm text-stone-600"
+            >
+              Đang kiểm tra truy cập máy chủ…
+            </p>
+          }
+        >
+          <EditorGate />
+        </Suspense>
 
         <footer className="flex flex-col gap-1 border-t border-stone-200 pt-5 text-xs text-stone-500 sm:flex-row sm:items-center sm:justify-between">
           <p>

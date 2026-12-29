@@ -1,4 +1,5 @@
 import { connection, type NextRequest, NextResponse } from "next/server";
+import { authorizeApiRequest } from "@/lib/apiRouteAuth";
 import {
   apiErrorResponse,
   parseOptionalLimit,
@@ -9,6 +10,8 @@ import { PersistenceError } from "@/lib/persistenceErrors";
 import type { CreateSavedAddressInput } from "@/types/persistence";
 
 export async function GET(request: NextRequest): Promise<NextResponse> {
+  const denied = authorizeApiRequest(request);
+  if (denied) return denied;
   try {
     await connection();
     const sp = request.nextUrl.searchParams;
@@ -27,6 +30,8 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
 }
 
 export async function POST(request: Request): Promise<NextResponse> {
+  const denied = authorizeApiRequest(request);
+  if (denied) return denied;
   try {
     const body = await readJsonBody<CreateSavedAddressInput>(request);
     const repo = getDefaultRepository();

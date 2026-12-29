@@ -3,7 +3,7 @@ import { apiFetch, apiJson, jsonRequest } from "./clientApi";
 import { PersistenceError } from "./persistenceErrors";
 
 export type { CreateSessionInput, SessionPatch } from "../types/session";
-export type SessionStorageErrorKind = "quota" | "unavailable" | "storage";
+export type SessionStorageErrorKind = "quota" | "storage";
 
 export class SessionStorageError extends Error {
   constructor(readonly kind: SessionStorageErrorKind, message: string, cause?: unknown) {

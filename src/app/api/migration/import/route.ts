@@ -1,7 +1,13 @@
 import { NextResponse } from "next/server";
+import { authorizeApiRequest } from "@/lib/apiRouteAuth";
 import { apiErrorResponse } from "@/lib/apiResponse";
 import type { IndexedDbMigrationSnapshot } from "@/lib/legacySessionSnapshot";
-import { migrateSnapshotToSqliteAndDrive, verifyMigration } from "@/lib/migrationEngine";
+import {
+  finalizeMigrationCutover,
+  migrateSnapshotToSqliteAndDrive,
+  migrationSnapshotHash,
+  verifyMigration,
+} from "@/lib/migrationEngine";
 import { PersistenceError, toPersistenceError } from "@/lib/persistenceErrors";
 import { getDriveAdapter } from "@/lib/persistenceRepository";
 import { isAddressLines, isNonnegativeInt, isRecord, requireSessionInput, validSessionPatch } from "@/lib/sessionValidation";
@@ -55,6 +61,8 @@ async function parseSnapshot(request: Request): Promise<IndexedDbMigrationSnapsh
 }
 
 export async function POST(request: Request) {
+  const denied = authorizeApiRequest(request);
+  if (denied) return denied;
   let locked = false;
   try {
     const origin = request.headers.get("Origin");
@@ -66,7 +74,20 @@ export async function POST(request: Request) {
       "Yêu cầu di chuyển phải đến từ cùng ứng dụng.");
     if (state.photoOverlayMigrationInProgress) throw new PersistenceError("conflict", "Một lượt di chuyển đang chạy. Hãy thử lại sau.");
     state.photoOverlayMigrationInProgress = locked = true;
+    const contentType = request.headers.get("content-type")?.toLowerCase() ?? "";
+    if (contentType.startsWith("application/json")) {
+      // Same authenticated route/mode: irreversible cutover acknowledgement sent by
+      // the browser only after its locked read-side recheck succeeded and before
+      // destructive local deletion of the legacy IndexedDB database.
+      let body: unknown;
+      try { body = await request.json(); } catch { throw new PersistenceError("validation_error", "Nội dung yêu cầu JSON không hợp lệ."); }
+      requireSessionInput(isRecord(body) && body.mode === "finalize" && typeof body.snapshotHash === "string" &&
+        /^[0-9a-f]{64}$/.test(body.snapshotHash), "Yêu cầu hoàn tất chuyển đổi không hợp lệ.");
+      const migration = finalizeMigrationCutover(body.snapshotHash, getDefaultDb());
+      return NextResponse.json({ finalized: true, status: migration.status, snapshotHash: body.snapshotHash });
+    }
     const snapshot = await parseSnapshot(request);
+    const snapshotHash = migrationSnapshotHash(snapshot);
     const db = getDefaultDb();
     // No credentials are needed to retire a legacy database that contains no assets.
     const none = () => { throw new Error("No migration asset expected"); };
@@ -80,7 +101,7 @@ export async function POST(request: Request) {
         message: failure?.message ?? verification.issues[0]?.message ?? "Không xác minh được dữ liệu di chuyển.",
       }, summary, verification }, { status: failure ? new PersistenceError(failure.code, failure.message).httpStatus : 422 });
     }
-    return NextResponse.json({ summary, verification });
+    return NextResponse.json({ summary, verification, snapshotHash });
   } catch (error) {
     return apiErrorResponse(toPersistenceError(error, "db_error", "di chuyển phiên cũ"), "di chuyển phiên cũ");
   } finally {

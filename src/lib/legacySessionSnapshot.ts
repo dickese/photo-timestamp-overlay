@@ -68,21 +68,54 @@ function signature(snapshot: IndexedDbMigrationSnapshot): string {
   return JSON.stringify({ ...snapshot, assets: snapshot.assets.map(({ blob, ...asset }) => ({ ...asset, size: blob.size, type: blob.type })) });
 }
 
+export interface DeleteVerifiedLegacyOptions {
+  /**
+   * Runs after the locked read-side recheck succeeds and before destructive
+   * deletion (e.g. authenticated server cutover finalization/ack). If it throws,
+   * the verified legacy stores are kept intact.
+   */
+  beforeDelete?: () => Promise<void>;
+}
+
+const SOURCE_CHANGED_MESSAGE = "Dữ liệu nguồn vừa thay đổi. Hãy đóng các tab cũ rồi kiểm tra lại.";
+
 /**
  * Retire only the verified source. A version-change transaction excludes legacy
  * writers while checking parity. Legacy app versions open version 1 explicitly.
  * Asset IDs refer to immutable originals in the legacy app.
+ *
+ * Cutover is two-phase: phase 1 atomically rechecks parity and commits a version
+ * bump that locks out version-1 legacy writers while keeping stores intact;
+ * `beforeDelete` then acknowledges/finalizes cutover on the server; only after
+ * that succeeds do we delete the stores and database.
  */
-export async function deleteVerifiedLegacyDatabase(snapshot: IndexedDbMigrationSnapshot, onBlocked: () => void, idb = globalThis.indexedDB): Promise<void> {
+export async function deleteVerifiedLegacyDatabase(
+  snapshot: IndexedDbMigrationSnapshot,
+  onBlocked: () => void,
+  idb = globalThis.indexedDB,
+  options: DeleteVerifiedLegacyOptions = {},
+): Promise<void> {
   const expected = signature(snapshot);
-  await new Promise<void>((resolve, reject) => {
-    const request = idb.open(SESSION_DB_NAME, 2);
+  const probe = await openLegacy(idb, SESSION_DB_NAME);
+  let currentVersion = 0;
+  if (probe) {
+    currentVersion = probe.version;
+    probe.close();
+  }
+
+  // Phase 1: locked read-side recheck; keep stores until finalization succeeds.
+  const lockedVersion = await new Promise<number>((resolve, reject) => {
+    const request = idb.open(SESSION_DB_NAME, Math.max(2, currentVersion + 1));
     let changed = false;
+    let verified = false;
     request.onblocked = onBlocked;
     request.onupgradeneeded = () => {
       const db = request.result;
       const tx = request.transaction!;
-      if (!db.objectStoreNames.length && !snapshot.assets.length && !snapshot.sessions.length && !snapshot.edits.length && !snapshot.folders.length) return;
+      if (!db.objectStoreNames.length && !snapshot.assets.length && !snapshot.sessions.length && !snapshot.edits.length && !snapshot.folders.length) {
+        verified = true;
+        return;
+      }
       if (!stores.every((store) => db.objectStoreNames.contains(store))) {
         changed = true;
         tx.abort();
@@ -95,8 +128,32 @@ export async function deleteVerifiedLegacyDatabase(snapshot: IndexedDbMigrationS
             tx.abort();
             return;
           }
-          for (const store of stores) db.deleteObjectStore(store);
+          verified = true;
         }).catch(() => { try { tx.abort(); } catch { /* Already aborted. */ } });
+    };
+    request.onsuccess = () => {
+      const db = request.result;
+      db.close();
+      if (verified) resolve(db.version);
+      else reject(changed ? new Error(SOURCE_CHANGED_MESSAGE) : new Error("Không thể khóa dữ liệu phiên cũ an toàn."));
+    };
+    request.onerror = () => reject(changed
+      ? new Error(SOURCE_CHANGED_MESSAGE)
+      : request.error ?? new Error("Không khóa được dữ liệu phiên cũ."));
+  });
+
+  // Server finalization/ack must succeed before any destructive local deletion.
+  if (options.beforeDelete) await options.beforeDelete();
+
+  // Phase 2: destructive deletion of the locked, finalized legacy stores/database.
+  await new Promise<void>((resolve, reject) => {
+    const request = idb.open(SESSION_DB_NAME, lockedVersion + 1);
+    request.onblocked = onBlocked;
+    request.onupgradeneeded = () => {
+      const db = request.result;
+      for (const store of stores) {
+        if (db.objectStoreNames.contains(store)) db.deleteObjectStore(store);
+      }
     };
     request.onsuccess = () => {
       const db = request.result;
@@ -105,11 +162,9 @@ export async function deleteVerifiedLegacyDatabase(snapshot: IndexedDbMigrationS
       if (hasStores) reject(new Error("Không thể khóa dữ liệu phiên cũ an toàn."));
       else resolve();
     };
-    request.onerror = () => reject(changed
-      ? new Error("Dữ liệu nguồn vừa thay đổi. Hãy đóng các tab cũ rồi kiểm tra lại.")
-      : request.error ?? new Error("Không khóa được dữ liệu phiên cũ."));
+    request.onerror = () => reject(request.error ?? new Error("Không khóa được dữ liệu phiên cũ."));
   });
-  return new Promise((resolve, reject) => {
+  return new Promise<void>((resolve, reject) => {
     const request = idb.deleteDatabase(SESSION_DB_NAME);
     request.onblocked = onBlocked;
     request.onsuccess = () => resolve();

@@ -54,7 +54,7 @@ import {
 } from "@/lib/apiSessionRepository";
 import CompositionPanel from "@/components/CompositionPanel";
 import LegacyMigrationGate from "@/components/LegacyMigrationGate";
-import type { SessionRecord } from "@/types/session";
+import { MAX_QUEUE_SIZE, type SessionRecord } from "@/types/session";
 import { readXlsxSheets } from "@/lib/xlsxReader";
 
 type AddressLines = [string, string, string];
@@ -66,8 +66,9 @@ interface QueueItem {
   image: HTMLImageElement | null;
   /** Object URL for `image`; empty while not loaded. */
   url: string;
-  /** Stable repository asset id; null when persistence is unavailable/failed. */
+  /** Linked asset id; keep the pending id and File in memory for retry. */
   assetId: string | null;
+  upload?: { assetId: string; file: File };
   loaded: boolean;
   name: string;
   width: number;
@@ -81,8 +82,6 @@ interface PendingCandidate {
   name: string;
   timestampValue: string;
 }
-
-const MAX_QUEUE_SIZE = 20;
 
 const ADDRESS_PLACEHOLDERS = [
   "Số nhà, tên đường",
@@ -316,6 +315,7 @@ interface BatchImage {
   file: File;
   /** Stable repository asset id; null until the original Blob is persisted. */
   assetId: string | null;
+  pendingAssetId?: string;
   width: number | null;
   height: number | null;
   decodeError: string | null;
@@ -697,7 +697,6 @@ function BackendOverlayEditor() {
   const [queueSessionError, setQueueSessionError] = useState<string | null>(
     null,
   );
-  const [storageUnavailable, setStorageUnavailable] = useState(false);
 
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const itemsRef = useRef<QueueItem[]>([]);
@@ -708,7 +707,6 @@ function BackendOverlayEditor() {
   const pastedSequenceRef = useRef(0);
   const addChainRef = useRef<Promise<void>>(Promise.resolve());
   const activeSessionIdRef = useRef<string | null>(null);
-  const storageUnavailableRef = useRef(false);
   const autosaveTimerRef = useRef<number | null>(null);
   const pendingAutosaveItemIdRef = useRef<string | null>(null);
   const loadingQueueItemRef = useRef<Map<string, Promise<QueueItem | null>>>(
@@ -744,24 +742,10 @@ function BackendOverlayEditor() {
     cause: unknown,
     options: { sessionSection?: boolean } = {},
   ): void {
-    if (
-      cause instanceof SessionStorageError &&
-      cause.kind === "unavailable"
-    ) {
-      storageUnavailableRef.current = true;
-      if (isMountedRef.current) {
-        setStorageUnavailable(true);
-        if (options.sessionSection) {
-          setQueueSessionError(null);
-        }
-      }
-      return;
-    }
-
     const message =
       cause instanceof SessionStorageError
         ? cause.message
-        : "Không lưu được dữ liệu. Vui lòng thử lại.";
+        : "Không lưu được dữ liệu vào máy chủ. Vui lòng thử lại.";
     if (!isMountedRef.current) {
       return;
     }
@@ -803,19 +787,7 @@ function BackendOverlayEditor() {
         if (cancelled || !isMountedRef.current) {
           return;
         }
-        if (
-          cause instanceof SessionStorageError &&
-          cause.kind === "unavailable"
-        ) {
-          storageUnavailableRef.current = true;
-          setStorageUnavailable(true);
-        } else {
-          setQueueSessionError(
-            cause instanceof SessionStorageError
-              ? cause.message
-              : "Không đọc được danh sách phiên đã lưu.",
-          );
-        }
+        reportStorageError(cause, { sessionSection: true });
       });
     return () => {
       cancelled = true;
@@ -824,7 +796,7 @@ function BackendOverlayEditor() {
 
   async function saveEditForItem(itemId: string): Promise<void> {
     const sessionId = activeSessionIdRef.current;
-    if (!sessionId || storageUnavailableRef.current) {
+    if (!sessionId) {
       return;
     }
     const index = itemsRef.current.findIndex((item) => item.id === itemId);
@@ -852,7 +824,7 @@ function BackendOverlayEditor() {
   }
 
   function scheduleAutosave(itemId: string): void {
-    if (!activeSessionIdRef.current || storageUnavailableRef.current) {
+    if (!activeSessionIdRef.current) {
       return;
     }
     if (autosaveTimerRef.current !== null) {
@@ -972,10 +944,9 @@ function BackendOverlayEditor() {
     }
   }
 
-  async function persistAcceptedQueueItems(
-    entries: readonly { itemId: string; file: File; name: string }[],
-  ): Promise<void> {
-    if (entries.length === 0 || storageUnavailableRef.current) {
+  async function persistAcceptedQueueItems(): Promise<void> {
+    const pending = itemsRef.current.filter((item) => item.upload);
+    if (pending.length === 0 || !isMountedRef.current) {
       return;
     }
 
@@ -990,7 +961,7 @@ function BackendOverlayEditor() {
         setActiveSession(session.id);
       } catch (cause) {
         console.error("Creating queue session failed:", cause);
-        reportStorageError(cause);
+        reportStorageError(cause, { sessionSection: true });
         return;
       }
     }
@@ -1001,25 +972,25 @@ function BackendOverlayEditor() {
     }
 
     let persistedAny = false;
-    for (const entry of entries) {
-      if (storageUnavailableRef.current || !isMountedRef.current) {
+    for (const entry of pending) {
+      if (!isMountedRef.current || activeSessionIdRef.current !== sessionId) {
         break;
       }
       const existing = itemsRef.current.find(
-        (item) => item.id === entry.itemId,
+        (item) => item.id === entry.id,
       );
-      if (!existing || existing.assetId) {
+      if (!existing?.upload) {
         continue;
       }
 
-      const assetId = newSessionId();
+      const { assetId, file } = existing.upload;
       try {
         await saveAsset({
           assetId,
-          blob: entry.file,
-          mimeType: entry.file.type || "application/octet-stream",
-          fileName: entry.name,
-          size: entry.file.size,
+          blob: file,
+          mimeType: file.type || "application/octet-stream",
+          fileName: existing.name,
+          size: file.size,
           width: existing.width,
           height: existing.height,
           kind: "image",
@@ -1027,25 +998,15 @@ function BackendOverlayEditor() {
         });
       } catch (cause) {
         console.error("Persisting queue image failed:", cause);
-        reportStorageError(cause);
+        reportStorageError(cause, { sessionSection: true });
         break;
       }
 
-      // Link the in-memory item as soon as its asset exists so later edits
-      // can autosave and removal can delete its edit record.
-      const linkedItems = itemsRef.current.map((item) =>
-        item.id === entry.itemId ? { ...item, assetId } : item,
-      );
-      itemsRef.current = linkedItems;
-      if (isMountedRef.current) {
-        setItems(linkedItems);
-      }
-
       const latestIndex = itemsRef.current.findIndex(
-        (item) => item.id === entry.itemId,
+        (item) => item.id === entry.id,
       );
       const latest = itemsRef.current[latestIndex];
-      if (!latest) {
+      if (!latest || activeSessionIdRef.current !== sessionId) {
         continue;
       }
       try {
@@ -1061,10 +1022,15 @@ function BackendOverlayEditor() {
             latest.addressLines[2],
           ],
         });
+        const linkedItems = itemsRef.current.map((item) =>
+          item.id === entry.id ? { ...item, assetId, upload: undefined } : item,
+        );
+        itemsRef.current = linkedItems;
+        if (isMountedRef.current) setItems(linkedItems);
         persistedAny = true;
       } catch (cause) {
         console.error("Persisting queue edit failed:", cause);
-        reportStorageError(cause);
+        reportStorageError(cause, { sessionSection: true });
         break;
       }
     }
@@ -1088,12 +1054,12 @@ function BackendOverlayEditor() {
     if (persistedAny && activeSessionIdRef.current === sessionId) {
       try {
         await updateSession(sessionId, {
-          imageCount: itemsRef.current.length,
+          imageCount: itemsRef.current.filter((item) => item.assetId).length,
         });
       } catch (cause) {
         reportStorageError(cause);
       }
-      await refreshQueueSessions();
+      if (!itemsRef.current.some((item) => item.upload)) await refreshQueueSessions();
     }
   }
 
@@ -1171,11 +1137,6 @@ function BackendOverlayEditor() {
             MAX_QUEUE_SIZE - itemsRef.current.length,
           );
           const accepted: QueueItem[] = [];
-          const persistEntries: {
-            itemId: string;
-            file: File;
-            name: string;
-          }[] = [];
           const failedToDecode: string[] = [];
           const overLimit: string[] = [];
 
@@ -1198,17 +1159,13 @@ function BackendOverlayEditor() {
               image: entry.result.image,
               url: entry.result.url,
               assetId: null,
+              upload: { assetId: newSessionId(), file: entry.candidate.file },
               loaded: true,
               name: entry.candidate.name,
               width: entry.result.image.naturalWidth,
               height: entry.result.image.naturalHeight,
               timestampValue: entry.candidate.timestampValue,
               addressLines: [...resolvedAddressLines],
-            });
-            persistEntries.push({
-              itemId,
-              file: entry.candidate.file,
-              name: entry.candidate.name,
             });
           }
 
@@ -1228,7 +1185,7 @@ function BackendOverlayEditor() {
           );
           setError(null);
 
-          await persistAcceptedQueueItems(persistEntries);
+          await persistAcceptedQueueItems();
         })
         .catch((cause) => {
           console.error("Adding images failed:", cause);
@@ -1437,7 +1394,7 @@ function BackendOverlayEditor() {
     }
 
     const sessionId = activeSessionIdRef.current;
-    if (sessionId && removed.assetId && !storageUnavailableRef.current) {
+    if (sessionId && removed.assetId) {
       const removedAssetId = removed.assetId;
       const removedIndex = index;
       void (async () => {
@@ -2362,19 +2319,17 @@ function BackendOverlayEditor() {
               </button>
             </div>
 
-            {storageUnavailable && (
-              <p className="mb-2 text-[11px] leading-5 text-stone-500">
-                Lưu trữ cục bộ (IndexedDB) không khả dụng — ảnh vẫn dùng được
-                trong phiên làm việc này nhưng sẽ không được lưu.
-              </p>
-            )}
-
             {queueSessionError && (
               <p
                 role="alert"
                 className="mb-2 rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-[11px] leading-5 text-red-700"
               >
                 {queueSessionError}
+                {items.some((item) => item.upload) && (
+                  <button type="button" className="ml-2 underline" onClick={() => {
+                    addChainRef.current = addChainRef.current.then(persistAcceptedQueueItems);
+                  }}>Thử lưu lại vào máy chủ</button>
+                )}
               </p>
             )}
 
@@ -2666,14 +2621,13 @@ function BatchPanel() {
   const [batchSessionError, setBatchSessionError] = useState<string | null>(
     null,
   );
-  const [batchStorageUnavailable, setBatchStorageUnavailable] = useState(false);
 
   const foldersRef = useRef<BatchFolder[]>([]);
   const settingsRef = useRef<BatchSettings>(settings);
   const excelInfoRef = useRef<BatchExcelInfo | null>(null);
   const excelAssetIdRef = useRef<string | null>(null);
+  const pendingExcelRef = useRef<{ assetId: string; file: File } | null>(null);
   const activeBatchSessionIdRef = useRef<string | null>(null);
-  const batchStorageUnavailableRef = useRef(false);
   const batchAutosaveTimerRef = useRef<number | null>(null);
   const batchPersistPendingRef = useRef(false);
   const batchPersistChainRef = useRef<Promise<void>>(Promise.resolve());
@@ -2719,19 +2673,7 @@ function BatchPanel() {
         if (cancelled || !isMountedRef.current) {
           return;
         }
-        if (
-          cause instanceof SessionStorageError &&
-          cause.kind === "unavailable"
-        ) {
-          batchStorageUnavailableRef.current = true;
-          setBatchStorageUnavailable(true);
-        } else {
-          setBatchSessionError(
-            cause instanceof SessionStorageError
-              ? cause.message
-              : "Không đọc được danh sách phiên đã lưu.",
-          );
-        }
+        reportBatchStorageError(cause);
       });
     return () => {
       cancelled = true;
@@ -2759,24 +2701,13 @@ function BatchPanel() {
   }
 
   function reportBatchStorageError(cause: unknown): void {
-    if (
-      cause instanceof SessionStorageError &&
-      cause.kind === "unavailable"
-    ) {
-      batchStorageUnavailableRef.current = true;
-      if (isMountedRef.current) {
-        setBatchStorageUnavailable(true);
-        setBatchSessionError(null);
-      }
-      return;
-    }
     if (!isMountedRef.current) {
       return;
     }
     setBatchSessionError(
       cause instanceof SessionStorageError
         ? cause.message
-        : "Không lưu được dữ liệu. Vui lòng thử lại.",
+        : "Không lưu được dữ liệu vào máy chủ. Vui lòng thử lại.",
     );
   }
 
@@ -2818,12 +2749,13 @@ function BatchPanel() {
   function persistBatchSnapshot(): Promise<void> {
     batchPersistPendingRef.current = false;
     const run = async (): Promise<void> => {
-      if (!isMountedRef.current || batchStorageUnavailableRef.current) {
+      if (!isMountedRef.current) {
         return;
       }
       const snapshotFolders = foldersRef.current;
       const snapshotSettings = settingsRef.current;
       const snapshotExcelInfo = excelInfoRef.current;
+      const pendingExcel = pendingExcelRef.current;
       const totalImages = snapshotFolders.reduce(
         (sum, folder) => sum + folder.images.length,
         0,
@@ -2837,6 +2769,17 @@ function BatchPanel() {
       }
 
       try {
+        if (pendingExcel) {
+          const { assetId, file } = pendingExcel;
+          await saveAsset({
+            assetId, blob: file, fileName: file.name, size: file.size, width: 0, height: 0, kind: "excel",
+            mimeType: file.type || "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            createdAt: new Date().toISOString(),
+          });
+          if (pendingExcelRef.current !== pendingExcel) return;
+          excelAssetIdRef.current = assetId;
+          pendingExcelRef.current = null;
+        }
         if (!activeBatchSessionIdRef.current) {
           const session = await createSession({
             kind: "batch",
@@ -2857,10 +2800,10 @@ function BatchPanel() {
         let assignedAny = false;
         for (const folder of snapshotFolders) {
           for (const image of folder.images) {
-            if (image.assetId || batchStorageUnavailableRef.current) {
+            if (image.assetId) {
               continue;
             }
-            const assetId = newSessionId();
+            const assetId = (image.pendingAssetId ??= newSessionId());
             await saveAsset({
               assetId,
               blob: image.file,
@@ -2937,9 +2880,6 @@ function BatchPanel() {
   }
 
   function scheduleBatchPersist(): void {
-    if (batchStorageUnavailableRef.current) {
-      return;
-    }
     batchPersistPendingRef.current = true;
     if (batchAutosaveTimerRef.current !== null) {
       window.clearTimeout(batchAutosaveTimerRef.current);
@@ -2968,7 +2908,7 @@ function BatchPanel() {
    */
   async function recycleBatchSessionForNewFolders(): Promise<void> {
     const oldSessionId = activeBatchSessionIdRef.current;
-    if (!oldSessionId || batchStorageUnavailableRef.current) {
+    if (!oldSessionId) {
       return;
     }
     cancelScheduledBatchPersist();
@@ -3202,30 +3142,9 @@ function BatchPanel() {
         replaceBatchAddresses(foldersRef.current, selected.mapping.map),
       );
 
-      if (!batchStorageUnavailableRef.current) {
-        const excelAssetId = newSessionId();
-        try {
-          await saveAsset({
-            assetId: excelAssetId,
-            blob: file,
-            mimeType:
-              file.type ||
-              "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            fileName: file.name,
-            size: file.size,
-            width: 0,
-            height: 0,
-            kind: "excel",
-            createdAt: new Date().toISOString(),
-          });
-          excelAssetIdRef.current = excelAssetId;
-        } catch (cause) {
-          console.error("Persisting batch Excel file failed:", cause);
-          reportBatchStorageError(cause);
-        }
-        if (isMountedRef.current && generation === excelGenerationRef.current) {
-          await persistBatchSnapshot();
-        }
+      if (isMountedRef.current && generation === excelGenerationRef.current) {
+        pendingExcelRef.current = { assetId: newSessionId(), file };
+        await persistBatchSnapshot();
       }
     } catch (cause) {
       console.error("Excel read failed:", cause);
@@ -3307,6 +3226,7 @@ function BatchPanel() {
     excelGenerationRef.current += 1;
     addressMapRef.current = null;
     excelAssetIdRef.current = null;
+    pendingExcelRef.current = null;
 
     // Clearing the in-memory batch detaches it from the saved session; the
     // saved session itself stays in Recent Sessions until deleted there.
@@ -3417,6 +3337,7 @@ function BatchPanel() {
       const restoredExcelInfo = parseStoredBatchExcelInfo(session.excelInfo);
       commitExcelInfo(restoredExcelInfo);
       excelAssetIdRef.current = session.excelAssetId ?? null;
+      pendingExcelRef.current = null;
 
       // Rebuilding the address map needs the original Excel rows (a later
       // folder import or re-import relies on them); read back only the saved
@@ -3712,19 +3633,15 @@ function BatchPanel() {
           </button>
         </div>
 
-        {batchStorageUnavailable && (
-          <p className="mb-2 text-[11px] leading-5 text-stone-500">
-            Lưu trữ cục bộ (IndexedDB) không khả dụng — batch vẫn dùng được
-            trong phiên làm việc này nhưng sẽ không được lưu.
-          </p>
-        )}
-
         {batchSessionError && (
           <p
             role="alert"
             className="mb-2 rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-[11px] leading-5 text-red-700"
           >
             {batchSessionError}
+            <button type="button" className="ml-2 underline" onClick={() => void persistBatchSnapshot()}>
+              Thử lưu lại vào máy chủ
+            </button>
           </p>
         )}
 

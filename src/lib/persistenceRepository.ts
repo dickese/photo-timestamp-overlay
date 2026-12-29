@@ -31,7 +31,7 @@ import {
   PersistenceError,
   toPersistenceError,
 } from "./persistenceErrors";
-import { getDefaultDb } from "./sqliteDb";
+import { assertNoPendingDriveCleanup, getDefaultDb } from "./sqliteDb";
 import { decryptSecret, encryptSecret } from "./tokenCrypto";
 
 const REFRESH_TOKEN_CREDENTIAL_KEY = "google_oauth_refresh_token";
@@ -382,6 +382,7 @@ export class PersistenceRepository {
     input: OriginalPhotoUpload,
     drive: DriveAdapter,
   ): Promise<OriginalPhotoUploadResult> {
+    assertNoPendingDriveCleanup(this.db, input.correlationKey.trim());
     const { photo: initial } = this.getOrCreateOriginalPhoto({
       id: input.id,
       mimeType: input.mimeType,

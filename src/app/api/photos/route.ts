@@ -1,4 +1,5 @@
 import { connection, type NextRequest, NextResponse } from "next/server";
+import { authorizeApiRequest } from "@/lib/apiRouteAuth";
 import { apiErrorResponse, parseOptionalLimit } from "@/lib/apiResponse";
 import { PersistenceError } from "@/lib/persistenceErrors";
 import {
@@ -19,6 +20,8 @@ function parseOptionalIntField(value: FormDataEntryValue | null): number | null 
 }
 
 export async function GET(request: NextRequest): Promise<NextResponse> {
+  const denied = authorizeApiRequest(request);
+  if (denied) return denied;
   try {
     await connection();
     const limit = parseOptionalLimit(request.nextUrl.searchParams.get("limit"), 100);
@@ -31,6 +34,8 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
 }
 
 export async function POST(request: Request): Promise<NextResponse> {
+  const denied = authorizeApiRequest(request);
+  if (denied) return denied;
   try {
     const formData = await request.formData();
     const file = formData.get("file");

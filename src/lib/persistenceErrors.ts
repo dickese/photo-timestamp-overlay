@@ -7,6 +7,7 @@
 import type { PersistenceErrorCode } from "../types/persistence";
 
 const HTTP_STATUS_BY_CODE: Record<PersistenceErrorCode, number> = {
+  auth_required: 401,
   auth_revoked: 401,
   remote_file_missing: 404,
   drive_storage_full: 507,

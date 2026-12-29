@@ -3,12 +3,12 @@
 import { useEffect, useRef, useState } from "react";
 import { canvasToJpegBlob, canvasToPngBlob, PNG_MIME_TYPE, renderPhotoOverlay } from "@/lib/canvasRenderer";
 import { apiFetch, apiJson, jsonRequest } from "@/lib/clientApi";
+import { originalPhotoCorrelationKey, scheduleCompositionSave, type CompositionDraft as Draft } from "@/lib/compositionDraft";
 import { newSessionId } from "@/lib/apiSessionRepository";
 import { PersistenceError } from "@/lib/persistenceErrors";
 import { DEFAULT_OVERLAY_CONFIG } from "@/types/overlay";
-import type { Composition, CreateCompositionInput, OriginalPhoto, SavedAddress } from "@/types/persistence";
+import type { Composition, OriginalPhoto, SavedAddress } from "@/types/persistence";
 
-type Draft = Required<Pick<CreateCompositionInput, "photoId" | "addressId" | "overlayTimestamp" | "overlayConfig">>;
 type AddressFields = Pick<SavedAddress, "streetLine" | "wardName" | "provinceName">;
 type Props = {
   decodeImage: (blob: Blob) => Promise<{ image: HTMLImageElement; url: string } | null>;
@@ -54,7 +54,7 @@ export default function CompositionPanel({ decodeImage, formatInputDate, parseIn
   const [saved, setSaved] = useState<Draft | null>(null);
   const [failed, setFailed] = useState<{ draft: Draft; error: string } | null>(null);
   const [saving, setSaving] = useState(false);
-  const [file, setFile] = useState<{ file: File; key: string } | null>(null);
+  const [file, setFile] = useState<File | null>(null);
   const [addressFields, setAddressFields] = useState<AddressFields>(emptyAddress);
   const [operation, setOperation] = useState<string | null>(null);
   const [actionError, setActionError] = useState("");
@@ -124,18 +124,11 @@ export default function CompositionPanel({ decodeImage, formatInputDate, parseIn
 
   useEffect(() => {
     if (!compositionId || !dirty || !validDraft || saving || failed?.draft === draft) return;
-    const timer = window.setTimeout(() => {
-      setSaving(true);
-      void apiJson<{ composition: Composition }>(compositionPath(compositionId), jsonRequest("PATCH", draft))
-        .then(({ composition }) => {
-          setSaved(draft);
-          setFailed(null);
-          setCatalog((previous) => ({ ...previous, compositions: replaceItem(previous.compositions, composition) }));
-        })
-        .catch((error: unknown) => setFailed({ draft, error: message(error) }))
-        .finally(() => setSaving(false));
-    }, 400);
-    return () => window.clearTimeout(timer);
+    return scheduleCompositionSave(compositionId, draft, () => setSaving(true), ({ composition }) => {
+      setSaved(draft);
+      setFailed(null);
+      setCatalog((previous) => ({ ...previous, compositions: replaceItem(previous.compositions, composition) }));
+    }, (error) => setFailed({ draft, error: message(error) }), () => setSaving(false));
   }, [compositionId, dirty, draft, failed, saving, validDraft]);
 
   useEffect(() => {
@@ -161,17 +154,18 @@ export default function CompositionPanel({ decodeImage, formatInputDate, parseIn
   function upload() {
     if (!file) return;
     void run("Tải ảnh gốc lên", async () => {
-      const decoded = await decodeImage(file.file);
+      const key = await originalPhotoCorrelationKey(file);
+      const decoded = await decodeImage(file);
       if (!decoded) throw new Error("Tệp không phải ảnh được hỗ trợ.");
       const body = new FormData();
-      body.set("file", file.file);
-      body.set("correlationKey", file.key);
+      body.set("file", file);
+      body.set("correlationKey", key);
       body.set("width", String(decoded.image.naturalWidth));
       body.set("height", String(decoded.image.naturalHeight));
       URL.revokeObjectURL(decoded.url);
       const { photo } = await apiJson<{ photo: OriginalPhoto }>("/api/photos", { method: "POST", body });
       setCatalog((previous) => ({ ...previous, photos: replaceItem(previous.photos, photo) }));
-      update({ photoId: photo.id, overlayTimestamp: overlayTimestamp || formatInputDate(new Date(file.file.lastModified)) });
+      update({ photoId: photo.id, overlayTimestamp: overlayTimestamp || formatInputDate(new Date(file.lastModified)) });
       setNotice("Đã chọn ảnh gốc.");
     });
   }
@@ -277,10 +271,7 @@ export default function CompositionPanel({ decodeImage, formatInputDate, parseIn
           </label>
           <div className="flex flex-wrap items-end gap-2">
             <label className="min-w-48 flex-1 text-sm">Tệp ảnh gốc
-              <input className={inputClass} type="file" accept="image/*" onChange={(event) => {
-                const picked = event.target.files?.[0];
-                setFile(picked ? { file: picked, key: `composition-photo:${newSessionId()}` } : null);
-              }} />
+              <input className={inputClass} type="file" accept="image/*" onChange={(event) => setFile(event.target.files?.[0] ?? null)} />
             </label>
             <button className={buttonClass} type="button" disabled={!file} onClick={upload}>Tải ảnh lên</button>
           </div>

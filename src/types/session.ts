@@ -11,6 +11,7 @@
  */
 
 export type SessionKind = "queue" | "batch";
+export const MAX_QUEUE_SIZE = 20;
 
 export interface CreateSessionInput {
   kind: SessionKind;
