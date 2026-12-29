@@ -12,7 +12,7 @@ import { DatabaseSync } from "node:sqlite";
 import { PersistenceError, toPersistenceError } from "./persistenceErrors";
 
 export const DB_PATH_ENV = "PHOTO_OVERLAY_DB_PATH";
-export const LATEST_SCHEMA_VERSION = 2;
+export const LATEST_SCHEMA_VERSION = 3;
 
 function assertServerRuntime(): void {
   if (typeof window !== "undefined") {
@@ -186,6 +186,18 @@ function runMigrations(db: DatabaseSync): void {
       `);
       db.prepare("INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (2, ?)")
         .run(new Date().toISOString());
+    });
+  }
+
+  if (currentVersion < 3) {
+    withTransaction(db, () => {
+      db.exec(`
+        ALTER TABLE asset_mappings ADD COLUMN content_key TEXT;
+        CREATE INDEX idx_asset_mappings_content ON asset_mappings (content_key);
+        CREATE INDEX idx_asset_mappings_drive ON asset_mappings (drive_file_id);
+        PRAGMA user_version = 3;
+      `);
+      db.prepare("INSERT INTO schema_migrations (version, applied_at) VALUES (3, ?)").run(new Date().toISOString());
     });
   }
 }

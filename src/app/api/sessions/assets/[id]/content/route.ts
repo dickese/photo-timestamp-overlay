@@ -1,6 +1,7 @@
 import { connection } from "next/server";
 import { authorizeApiRequest } from "@/lib/apiRouteAuth";
 import { apiErrorResponse } from "@/lib/apiResponse";
+import { sessionContentKey } from "@/lib/contentFingerprint";
 import { PersistenceError } from "@/lib/persistenceErrors";
 import { getDriveAdapter } from "@/lib/persistenceRepository";
 import { isNonnegativeInt, isRecord, requireSessionInput } from "@/lib/sessionValidation";
@@ -38,7 +39,8 @@ export async function PUT(request: Request, { params }: Context) {
     const form = await request.formData().catch(() => null);
     const file = form?.get("file");
     const raw = form?.get("metadata");
-    requireSessionInput(file instanceof File && typeof raw === "string" && form?.get("correlationKey") === sessionAssetKey(id), "Thiếu tệp, metadata hoặc mã tải lên phiên.");
+    const key = form?.get("correlationKey");
+    requireSessionInput(file instanceof File && typeof raw === "string" && typeof key === "string", "Thiếu tệp, metadata hoặc mã tải lên phiên.");
     let metadata: unknown;
     try { metadata = JSON.parse(raw); } catch { throw new PersistenceError("validation_error", "Metadata tệp không phải JSON hợp lệ."); }
     requireSessionInput(isRecord(metadata) && metadata.assetId === id && metadata.size === file.size &&
@@ -46,7 +48,11 @@ export async function PUT(request: Request, { params }: Context) {
       /^[\w.+-]+\/[\w.+-]+$/.test(metadata.mimeType) && typeof metadata.fileName === "string" && metadata.fileName.length <= 512 &&
       typeof metadata.createdAt === "string" && !Number.isNaN(Date.parse(metadata.createdAt)) &&
       isNonnegativeInt(metadata.width) && isNonnegativeInt(metadata.height), "Metadata tệp không hợp lệ.");
-    await new SqliteSessionRepository(getDefaultDb()).saveAssetMap({ ...metadata as unknown as AssetMetadata, blob: file }, getDriveAdapter());
+    // Keep old in-flight clients retryable; new clients bind the key to the
+    // actual request bytes before any completed Drive mapping can be reused.
+    const contentKey = key === sessionAssetKey(id) ? undefined : await sessionContentKey(file, metadata.mimeType, metadata.kind);
+    requireSessionInput(contentKey === undefined || key === contentKey, "Mã tải lên không khớp nội dung tệp phiên.");
+    await new SqliteSessionRepository(getDefaultDb()).saveAssetMap({ ...metadata as unknown as AssetMetadata, blob: file }, getDriveAdapter(), contentKey);
     return new Response(null, { status: 204 });
   } catch (error) {
     return apiErrorResponse(error, "lưu tệp phiên");

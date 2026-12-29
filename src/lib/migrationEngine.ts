@@ -49,6 +49,7 @@ export interface LegacyMigrationState {
   version: 1;
   status: "in_progress" | "verified" | "finalized";
   verifiedSnapshotHash: string | null;
+  verifiedTarget?: { hash: string; sessionIds: string[]; assetIds: string[] };
   owned: {
     sessions: string[];
     folders: string[];
@@ -82,26 +83,28 @@ function emptyMigrationState(): LegacyMigrationState {
 }
 
 function readMigrationState(db: DatabaseSync): LegacyMigrationState {
+  const row = db.prepare("SELECT value FROM app_settings WHERE key = ?").get(LEGACY_MIGRATION_STATE_KEY);
+  if (!row) return emptyMigrationState();
   try {
-    const row = db
-      .prepare("SELECT value FROM app_settings WHERE key = ?")
-      .get(LEGACY_MIGRATION_STATE_KEY) as { value?: unknown } | undefined;
-    if (!row || typeof row.value !== "string") return emptyMigrationState();
-    const parsed = JSON.parse(row.value) as Partial<LegacyMigrationState> | null;
-    if (!parsed || typeof parsed !== "object") return emptyMigrationState();
+    const parsed = JSON.parse(String(row.value)) as Partial<LegacyMigrationState> | null;
+    if (parsed?.version !== 1 || (parsed.status !== "in_progress" && parsed.status !== "verified" && parsed.status !== "finalized")) {
+      throw new Error("Invalid migration state");
+    }
     const owned = (parsed.owned ?? {}) as Partial<LegacyMigrationState["owned"]>;
     const verifiedSnapshotHash =
       typeof parsed.verifiedSnapshotHash === "string" && parsed.verifiedSnapshotHash.length > 0
         ? parsed.verifiedSnapshotHash
         : null;
-    const status =
-      (parsed.status === "verified" || parsed.status === "finalized") && verifiedSnapshotHash
-        ? parsed.status
-        : "in_progress";
+    if (parsed.status !== "in_progress" && !verifiedSnapshotHash) throw new Error("Missing verified snapshot hash");
     return {
       version: 1,
-      status,
+      status: parsed.status,
       verifiedSnapshotHash,
+      verifiedTarget: parsed.verifiedTarget && typeof parsed.verifiedTarget.hash === "string" ? {
+        hash: parsed.verifiedTarget.hash,
+        sessionIds: stringArray(parsed.verifiedTarget.sessionIds),
+        assetIds: stringArray(parsed.verifiedTarget.assetIds),
+      } : undefined,
       owned: {
         sessions: stringArray(owned.sessions),
         folders: stringArray(owned.folders),
@@ -110,8 +113,9 @@ function readMigrationState(db: DatabaseSync): LegacyMigrationState {
       },
     };
   } catch {
-    // A missing/corrupt marker must never be treated as permission to overwrite data.
-    return emptyMigrationState();
+    // A corrupt marker is not an old, unmarked import: cutover could already
+    // have happened, so fail closed instead of assuming legacy ownership.
+    throw new PersistenceError("conflict", "Không đọc được trạng thái di chuyển. Không thay đổi dữ liệu hiện có.");
   }
 }
 
@@ -123,6 +127,7 @@ function saveMigrationState(db: DatabaseSync, state: LegacyMigrationState): void
         ? state.status
         : "in_progress",
     verifiedSnapshotHash: state.verifiedSnapshotHash,
+    verifiedTarget: state.verifiedTarget,
     owned: {
       sessions: [...new Set(state.owned.sessions)].sort(),
       folders: [...new Set(state.owned.folders)].sort(),
@@ -272,6 +277,10 @@ export async function migrateSnapshotToSqliteAndDrive(
             settings_json = ?, excel_info_json = ?, excel_asset_id = ?
         WHERE id = ?
       `);
+      const recoveredSessions = new Set<string>();
+      const nativeEdit = db.prepare(`SELECT 1 FROM edits e JOIN asset_mappings a ON a.asset_id = e.asset_id
+        WHERE e.session_id = ? AND a.correlation_key <> ('idb-asset:' || e.asset_id) LIMIT 1`);
+      const nativeExcel = db.prepare("SELECT 1 FROM asset_mappings WHERE asset_id = ? AND correlation_key <> ?");
 
       for (const s of snapshot.sessions) {
         snapshotSessionIds.add(s.id);
@@ -291,6 +300,17 @@ export async function migrateSnapshotToSqliteAndDrive(
               excel_asset_id: string | null;
             }
           | undefined;
+        // 504cbdb did not record ownership. An old import preserved BOTH the
+        // source ID and its immutable creation identity; native creation assigns
+        // these server-side. Do not claim sessions with evidence of newer
+        // backend writes or that are already linked to native assets.
+        if (existing && !owned.sessions.has(s.id) && existing.created_at === s.createdAt && existing.kind === s.kind &&
+            Date.parse(existing.updated_at) <= Date.parse(s.updatedAt) &&
+            !nativeEdit.get(s.id) && (!existing.excel_asset_id || !nativeExcel.get(
+              existing.excel_asset_id, migrationCorrelationKeyForAsset(existing.excel_asset_id)))) {
+          recoveredSessions.add(s.id);
+          owned.sessions.add(s.id);
+        }
         if (!existing) {
           const result = insertSession.run(
             s.id,
@@ -360,7 +380,8 @@ export async function migrateSnapshotToSqliteAndDrive(
           insertFolder.run(f.sessionId, f.folderNumber, f.label, addressJson, missing);
           owned.folders.add(key);
           summary.foldersImported++;
-        } else if (owned.folders.has(key)) {
+        } else if (owned.folders.has(key) || recoveredSessions.has(f.sessionId)) {
+          owned.folders.add(key);
           if (
             existing.label !== f.label ||
             existing.address_lines_json !== addressJson ||
@@ -409,7 +430,8 @@ export async function migrateSnapshotToSqliteAndDrive(
           );
           owned.edits.add(key);
           summary.editsImported++;
-        } else if (owned.edits.has(key)) {
+        } else if (owned.edits.has(key) || recoveredSessions.has(e.sessionId)) {
+          owned.edits.add(key);
           if (
             Number(existing.item_order) !== e.order ||
             (existing.folder_number === null ? null : Number(existing.folder_number)) !== e.folderNumber ||
@@ -712,32 +734,40 @@ export async function migrateSnapshotToSqliteAndDrive(
   return summary;
 }
 
-/**
- * Irreversible cutover acknowledgement, called by the browser only after its
- * locked read-side recheck succeeded and immediately before destructive local
- * deletion of the legacy IndexedDB database. Once finalized, migrated rows are
- * active backend data and stale snapshots can no longer overwrite them.
- */
+function targetFingerprint(db: DatabaseSync, sessionIds: string[], assetIds: string[]): string {
+  const session = db.prepare("SELECT * FROM sessions WHERE id = ?");
+  const edits = db.prepare("SELECT * FROM edits WHERE session_id = ? ORDER BY asset_id");
+  const folders = db.prepare("SELECT * FROM folders WHERE session_id = ? ORDER BY folder_number");
+  const mapping = db.prepare("SELECT * FROM asset_mappings WHERE asset_id = ?");
+  const photo = db.prepare("SELECT * FROM original_photos WHERE id = ?");
+  return createHash("sha256").update(JSON.stringify([
+    sessionIds.map((id) => [id, session.get(id), edits.all(id), folders.all(id)]),
+    assetIds.map((id) => {
+      const row = mapping.get(id);
+      return [id, row, typeof row?.photo_id === "string" ? photo.get(row.photo_id) : null];
+    }),
+  ])).digest("hex");
+}
+
+/** Acknowledge exactly the verified source and destination before local deletion. */
 export function finalizeMigrationCutover(
   snapshotHash: string,
+  targetRevision: string,
   db: DatabaseSync,
 ): LegacyMigrationState {
-  const state = readMigrationState(db);
-  if (state.status === "finalized" && state.verifiedSnapshotHash === snapshotHash) {
-    return state;
-  }
-  if (state.status !== "verified" || state.verifiedSnapshotHash !== snapshotHash) {
-    throw new PersistenceError(
-      "conflict",
-      "Chỉ có thể hoàn tất chuyển đổi sau khi xác minh đúng bản dữ liệu phiên cũ.",
-    );
-  }
-  saveMigrationState(db, {
-    ...state,
-    status: "finalized",
-    verifiedSnapshotHash: snapshotHash,
+  return withTransaction(db, () => {
+    const state = readMigrationState(db);
+    const target = state.verifiedTarget;
+    if (state.status === "in_progress" || state.verifiedSnapshotHash !== snapshotHash || !target || target.hash !== targetRevision ||
+        targetFingerprint(db, target.sessionIds, target.assetIds) !== target.hash) {
+      throw new PersistenceError(
+        "conflict",
+        "Dữ liệu đích đã thay đổi hoặc chưa được xác minh. Hãy thử di chuyển lại.",
+      );
+    }
+    if (state.status !== "finalized") saveMigrationState(db, { ...state, status: "finalized" });
+    return readMigrationState(db);
   });
-  return readMigrationState(db);
 }
 
 function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
@@ -760,6 +790,11 @@ export async function verifyMigration(
   const issues: MigrationVerifyIssue[] = [];
   const snapshotHash = migrationSnapshotHash(snapshot);
   const storedState = readMigrationState(db);
+  const targetSessionIds = snapshot.sessions.map(({ id }) => id).sort();
+  const targetAssetIds = snapshot.assets.map(({ assetId }) => assetId).sort();
+  // Drive reads are async. The rows used by verification must stay unchanged
+  // across those awaits as well as between verification and finalization.
+  const targetHash = targetFingerprint(db, targetSessionIds, targetAssetIds);
   let metadataMismatches = 0;
   let checkedDriveFiles = 0;
   let readableDriveFiles = 0;
@@ -1030,21 +1065,25 @@ export async function verifyMigration(
     }
   }
 
-  const ok = issues.length === 0;
-  if (ok) {
-    // Record "verified" (cutover-ready, still reversible) for this snapshot.
-    // Never downgrade a matching "finalized" marker written by the cutover ack.
-    const current = readMigrationState(db);
-    const alreadyVerified = current.verifiedSnapshotHash === snapshotHash &&
-      (current.status === "verified" || current.status === "finalized");
-    if (!alreadyVerified) {
+  if (!issues.length) {
+    withTransaction(db, () => {
+      const current = readMigrationState(db);
+      if (targetFingerprint(db, targetSessionIds, targetAssetIds) !== targetHash ||
+          (current.status === "finalized" && current.verifiedSnapshotHash !== snapshotHash)) {
+        mismatch("target", "Dữ liệu đích đã thay đổi trong lúc xác minh. Hãy thử lại.");
+        return;
+      }
+      // Never downgrade a finalized marker. Refresh the target only after a
+      // successful full verification, including a retry after a lost ACK.
       saveMigrationState(db, {
         ...current,
-        status: "verified",
+        status: current.status === "finalized" ? "finalized" : "verified",
         verifiedSnapshotHash: snapshotHash,
+        verifiedTarget: { hash: targetHash, sessionIds: targetSessionIds, assetIds: targetAssetIds },
       });
-    }
+    });
   }
+  const ok = issues.length === 0;
   return {
     ok,
     counts,
@@ -1055,5 +1094,6 @@ export async function verifyMigration(
     metadataMismatches,
     issues,
     cutoverReady: ok,
+    targetRevision: ok ? targetHash : null,
   };
 }

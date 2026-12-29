@@ -1,17 +1,22 @@
 // Use only on a fresh test DB and a local server configured with fake Drive.
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { createHash, randomBytes } from "node:crypto";
+import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join, relative, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { chromium } from "playwright-core";
 
 const base = new URL(process.argv[2] ?? "http://localhost:3000");
-if (!['localhost', '127.0.0.1', '[::1]'].includes(base.hostname)) throw new Error("Use a local dev server with a disposable DB.");
-const dbPath = process.env.PHOTO_OVERLAY_SMOKE_DB_PATH;
-if (!dbPath || dbPath !== process.env.PHOTO_OVERLAY_DB_PATH || process.env.PHOTO_OVERLAY_DRIVE_MODE !== "fake") {
+if (!["http:", "https:"].includes(base.protocol) || !['localhost', '127.0.0.1', '[::1]'].includes(base.hostname)) throw new Error("Use a local dev server with a disposable DB.");
+const configuredDb = process.env.PHOTO_OVERLAY_SMOKE_DB_PATH;
+if (!configuredDb || configuredDb !== process.env.PHOTO_OVERLAY_DB_PATH || process.env.PHOTO_OVERLAY_DRIVE_MODE !== "fake") {
   throw new Error("Use a fresh disposable DB: set PHOTO_OVERLAY_SMOKE_DB_PATH and PHOTO_OVERLAY_DB_PATH to its path, and use fake Drive.");
 }
+const dbPath = await realpath(configuredDb);
+const tempRelative = relative(await realpath(tmpdir()), dbPath);
+assert.ok(tempRelative && !isAbsolute(tempRelative) && tempRelative !== ".." && !tempRelative.startsWith(`..${sep}`) &&
+  (await stat(dbPath)).isFile(), "Initialize a fresh disposable SQLite file under the OS temporary directory first");
 const token = process.env.PHOTO_OVERLAY_ACCESS_TOKEN;
 const auth = token ? { Authorization: `Bearer ${token}` } : {};
 const browser = await chromium.launch({ executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE, headless: true });
@@ -22,19 +27,26 @@ const page = await context.newPage();
 page.on("pageerror", (error) => errors.push(error.message));
 page.setDefaultTimeout(30_000);
 let db;
+let installedTrigger;
 
 function installFault(table, when) {
+  assert.equal(installedTrigger, undefined);
+  const name = `feat005_smoke_fault_${randomBytes(10).toString("hex")}`;
   // Real backend fault on a disposable DB. No interception of HTTP responses or server-only test API.
-  db.exec(`CREATE TRIGGER feat005_smoke_fault BEFORE UPDATE ON ${table} WHEN ${when}
+  db.exec(`CREATE TRIGGER ${name} BEFORE UPDATE ON ${table} WHEN ${when}
     BEGIN SELECT RAISE(ABORT, 'FEAT-005 smoke injected SQLite write failure'); END;`);
+  installedTrigger = name;
 }
 
 function removeFault() {
-  db?.exec("DROP TRIGGER IF EXISTS feat005_smoke_fault");
+  if (installedTrigger) {
+    db.exec(`DROP TRIGGER ${installedTrigger}`);
+    installedTrigger = undefined;
+  }
 }
 
 function get(path, headers = auth) {
-  return context.request.get(new URL(path, base).href, { headers });
+  return context.request.get(new URL(path, base).href, { headers, maxRedirects: 0 });
 }
 
 async function json(path) {
@@ -53,6 +65,22 @@ async function waitSession(kind, count = 1) {
 }
 
 try {
+  const inspection = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    for (const { name } of inspection.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name <> 'schema_migrations'").all()) {
+      assert.equal(inspection.prepare(`SELECT 1 FROM "${name.replaceAll('"', '""')}" LIMIT 1`).get(), undefined, `The smoke DB is not empty (${name})`);
+    }
+  } finally {
+    inspection.close();
+  }
+  const proof = createHash("sha256").update(dbPath).digest("hex");
+  const preflight = await get("/api/config", { ...auth, "X-Photo-Overlay-Smoke-Target": proof });
+  assert.ok(preflight.ok(), `Smoke preflight failed: HTTP ${preflight.status()}`);
+  const config = await preflight.json();
+  assert.equal(config.smokeTargetConfirmed, true, "The server did not confirm fake Drive and this exact disposable DB");
+  assert.equal(config.authRequired, Boolean(token));
+  db = new DatabaseSync(dbPath);
+  db.exec("PRAGMA busy_timeout = 5000");
   assert.equal((await page.goto(base.href))?.status(), 200);
   assert.equal((await json("/api/config")).authRequired, Boolean(token));
   if (token) {
@@ -68,9 +96,6 @@ try {
   assert.equal((await json("/api/compositions")).items.length, 0);
   assert.equal((await json("/api/sessions")).items.length, 0);
   assert.equal((await json("/api/photos")).items.length, 0);
-  assert.ok((await stat(dbPath)).isFile());
-  db = new DatabaseSync(dbPath);
-  db.exec("PRAGMA busy_timeout = 5000");
   const dataUrl = await page.evaluate(() => {
     const canvas = document.createElement("canvas");
     canvas.width = 960;
@@ -178,15 +203,58 @@ try {
       }
     }
   }
+  // Pause only the new edit PUT. Remove while its response is pending, then
+  // let the real server commit the PUT and require a following DELETE.
+  const queueEditEndpoint = new URL(`/api/sessions/${queue.id}/edits`, base).href;
+  const releaseEdit = Promise.withResolvers();
+  const holdQueueEdit = async (route) => {
+    if (route.request().method() === "PUT") await releaseEdit.promise;
+    await route.continue();
+  };
+  await page.route(queueEditEndpoint, holdQueueEdit);
+  const removedName = "removed-during-save.png";
+  const editStarted = page.waitForRequest((req) => req.url() === queueEditEndpoint && req.method() === "PUT");
+  await page.locator("#photo-upload").setInputFiles({ ...image, name: removedName });
+  const removeDuringSave = page.getByRole("button", { name: `Xóa ảnh ${removedName} khỏi hàng đợi`, exact: true });
+  try {
+    await removeDuringSave.waitFor();
+    const removedAssetId = (await editStarted).postDataJSON().assetId;
+    await removeDuringSave.click();
+    await removeDuringSave.waitFor({ state: "detached" });
+    const completedPut = page.waitForResponse((res) => res.url() === queueEditEndpoint && res.request().method() === "PUT");
+    const deletion = page.waitForResponse((res) => res.url() === `${queueEditEndpoint}/${removedAssetId}` && res.request().method() === "DELETE");
+    releaseEdit.resolve();
+    assert.equal((await completedPut).status(), 204);
+    assert.ok((await deletion).ok());
+    assert.deepEqual((await json(`/api/sessions/${queue.id}/edits`)).items.map((edit) => edit.assetId), [queueEdits[0].assetId]);
+    assert.equal((await get(`/api/sessions/assets/${removedAssetId}/content`)).status(), 404);
+  } finally {
+    releaseEdit.resolve();
+    await page.unroute(queueEditEndpoint, holdQueueEdit);
+  }
+  await page.reload();
+  await page.getByRole("button", { name: `Mở phiên ${queue.name}`, exact: true }).click();
+  await page.getByText("Hàng đợi (1/20)", { exact: true }).waitFor();
+  assert.equal(await removeDuringSave.count(), 0);
+
   const cappedQueue = waitSession("queue", 20);
   await page.locator("#photo-upload").setInputFiles(Array.from({ length: 20 }, (_, index) => ({ ...image, name: `queue-${index + 2}.png` })));
   await page.getByText("Hàng đợi (20/20)", { exact: true }).waitFor();
   await page.getByText(/không thêm: queue-21\.png/).waitFor();
   assert.equal((await cappedQueue).id, queue.id);
   assert.equal((await json(`/api/sessions/${queue.id}/edits`)).items.length, 20);
+  assert.equal(db.prepare(`SELECT COUNT(DISTINCT a.drive_file_id) AS count FROM edits e
+    JOIN asset_mappings a ON e.asset_id = a.asset_id WHERE e.session_id = ?`).get(queue.id).count, 1);
   const batchDir = join(temp, "batch");
   await mkdir(join(batchDir, "1"), { recursive: true });
-  await writeFile(join(batchDir, "1", image.name), png);
+  const batchDataUrl = await page.evaluate(() => {
+    const canvas = document.createElement("canvas");
+    canvas.width = 960; canvas.height = 1280;
+    const ctx = canvas.getContext("2d");
+    ctx.fillStyle = "#442233"; ctx.fillRect(0, 0, 960, 1280);
+    return canvas.toDataURL("image/png");
+  });
+  await writeFile(join(batchDir, "1", image.name), Buffer.from(batchDataUrl.split(",")[1], "base64"));
   installFault("asset_mappings", "NEW.upload_state = 'completed'");
   const batchFailed = page.waitForResponse((response) => response.url().endsWith("/content") && response.request().method() === "PUT");
   await page.locator("#batch-folder-input").setInputFiles(batchDir);
@@ -209,6 +277,10 @@ try {
   assert.match(await timestamp.inputValue(), /^2026-12-20T11:45/);
   await page.getByRole("button", { name: `Mở phiên ${queue.name}`, exact: true }).click();
   await page.getByText("960 × 1280 px", { exact: true }).waitFor();
+  await page.getByRole("button", { name: `Mở phiên ${batch.name}`, exact: true }).click();
+  const restoredBatchImages = page.getByRole("list", { name: "Ảnh trong folder 1", exact: true });
+  await restoredBatchImages.getByTitle(image.name, { exact: true }).waitFor();
+  assert.equal(await restoredBatchImages.getByRole("listitem").count(), 1);
 
   await page.evaluate(async (originalUrl) => {
     const blob = await (await fetch(originalUrl)).blob();
@@ -253,22 +325,39 @@ try {
     };
   }));
   const isMigrationRequest = (response) => response.url().endsWith("/api/migration/import") && response.request().method() === "POST";
+  const isFinalize = (response) => isMigrationRequest(response) && response.request().headers()["content-type"]?.startsWith("application/json");
+  const migrationEndpoint = new URL("/api/migration/import", base).href;
+  let targetEditStatus;
+  const mutateBeforeFinalize = async (route) => {
+    if (route.request().headers()["content-type"]?.startsWith("application/json")) {
+      const response = await context.request.delete(new URL("/api/sessions/legacy-smoke", base).href, { headers: auth, maxRedirects: 0 });
+      targetEditStatus = response.status();
+    }
+    await route.continue();
+  };
+  await page.route(migrationEndpoint, mutateBeforeFinalize);
   const migrated = page.waitForResponse((response) => isMigrationRequest(response) &&
     response.request().headers()["content-type"]?.startsWith("multipart/form-data"));
-  const finalized = page.waitForResponse((response) => isMigrationRequest(response) &&
-    response.request().headers()["content-type"]?.startsWith("application/json"));
+  const rejectedFinalize = page.waitForResponse(isFinalize);
   await migration.getByRole("button", { name: "Thử di chuyển lại" }).click();
   const { summary, verification } = await (await migrated).json();
   assert.equal(verification?.cutoverReady, true);
   assert.equal(summary.assetsSkippedAlreadyUploaded, 1);
   assert.equal(summary.assetsUploaded, 0);
+  assert.equal((await rejectedFinalize).status(), 409);
+  assert.equal(targetEditStatus, 204);
+  await migration.getByRole("alert").filter({ hasText: "[conflict]" }).waitFor();
+  assert.equal(await page.evaluate(async () => (await indexedDB.databases()).some((db) => db.name === "photo-overlay-sessions")), true);
+  await page.unroute(migrationEndpoint, mutateBeforeFinalize);
+  const finalized = page.waitForResponse(isFinalize);
+  await migration.getByRole("button", { name: "Thử di chuyển lại" }).click();
   assert.equal((await (await finalized).json()).finalized, true);
   await compositionUI.waitFor();
   assert.equal(await page.evaluate(async () => (await indexedDB.databases()).some((db) => db.name === "photo-overlay-sessions")), false);
   assert.equal((await json("/api/sessions/legacy-smoke")).session.name, "Legacy smoke after retry");
   assert.equal((await json("/api/sessions/legacy-smoke/edits")).items[0].timestampValue, "2026-12-20T09:00:00");
   assert.deepEqual(errors, []);
-  console.log(`PASS: composition upload/reselect, address, preview/PATCH, download/copy, SQLite failure/retry, reopen; queue cap 20 + queue/batch upload recovery; migration backend failure, changed source, retry and verified cutover; auth ${token ? "verified" : "disabled"}.`);
+  console.log(`PASS: confirmed fake Drive + disposable SQLite before writes; composition upload/reselect, address, preview/PATCH, download/copy, SQLite failure/retry, reopen; queue cap 20, removal during save/reopen, queue/batch upload recovery; migration backend failure, changed source, target deletion rejects finalize and preserves IndexedDB, retry + cutover; auth ${token ? "verified" : "disabled"}.`);
 } catch (error) {
   const details = error instanceof Error ? error.stack ?? error.message : String(error);
   console.error(token ? details.replaceAll(token, "[redacted]") : details);

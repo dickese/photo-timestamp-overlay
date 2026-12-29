@@ -139,16 +139,21 @@ describe("SQLite and Drive sessions", () => {
     expect(db.prepare("SELECT status FROM cleanup_jobs").get()).toMatchObject({ status: "pending" });
   });
 
-  it("upgrades a v1 database without losing session records", () => {
-    const { id } = repo.createSession({ kind: "batch", name: "v1 session" });
-    db.exec("DROP TABLE cleanup_jobs; DELETE FROM schema_migrations WHERE version = 2; PRAGMA user_version = 1;");
+  it("upgrades the v2 schema from baeab20 without losing session records, assets or cleanup jobs", async () => {
+    const { id } = repo.createSession({ kind: "batch", name: "v2 session" });
+    await repo.saveAssetMap(asset("v2-image"), drive);
+    db.exec(`DROP INDEX idx_asset_mappings_content; DROP INDEX idx_asset_mappings_drive;
+      ALTER TABLE asset_mappings DROP COLUMN content_key; DELETE FROM schema_migrations WHERE version = 3;
+      PRAGMA user_version = 2;
+      INSERT INTO cleanup_jobs (drive_file_id, asset_id, correlation_key, status) VALUES ('old-drive', 'old', 'old-key', 'pending');`);
     db.close();
     db = openDatabase(join(directory, "sessions.sqlite"));
     repo = new SqliteSessionRepository(db);
-    expect(db.prepare("PRAGMA user_version").get()).toMatchObject({ user_version: 2 });
-    expect(db.prepare("SELECT version FROM schema_migrations ORDER BY version").all()).toEqual([{ version: 1 }, { version: 2 }]);
-    expect(db.prepare("SELECT * FROM cleanup_jobs").all()).toEqual([]);
-    expect(repo.getSession(id)?.name).toBe("v1 session");
+    expect(db.prepare("PRAGMA user_version").get()).toMatchObject({ user_version: 3 });
+    expect(db.prepare("SELECT version FROM schema_migrations ORDER BY version").all()).toEqual([{ version: 1 }, { version: 2 }, { version: 3 }]);
+    expect(db.prepare("SELECT * FROM cleanup_jobs").all()).toMatchObject([{ drive_file_id: "old-drive", status: "pending" }]);
+    expect(repo.getSession(id)?.name).toBe("v2 session");
+    expect(await repo.getAssetBlob("v2-image", () => drive)).toMatchObject({ metadata: { assetId: "v2-image" } });
   });
 
   it("reports typed Drive failure and retries the same asset", async () => {

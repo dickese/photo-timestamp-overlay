@@ -97,18 +97,19 @@ export class SqliteSessionRepository {
 
   private enqueueOrphan(assetId: string): void {
     // A migrated image is a separately reusable OriginalPhoto, not a session-only file.
-    const row = this.db.prepare(`SELECT drive_file_id, correlation_key FROM asset_mappings
+    const row = this.db.prepare(`SELECT drive_file_id, COALESCE(content_key, correlation_key) AS remote_key FROM asset_mappings
       WHERE asset_id = ? AND photo_id IS NULL AND drive_file_id IS NOT NULL
       AND NOT EXISTS (SELECT 1 FROM edits WHERE asset_id = ?)
       AND NOT EXISTS (SELECT 1 FROM sessions WHERE excel_asset_id = ?)`).get(assetId, assetId, assetId);
     if (!row) return;
+    // Slots (even in different folders of one session) keep separate edit IDs,
+    // but can share the same Drive bytes. Retiring one must not retire the file.
+    this.db.prepare("DELETE FROM asset_mappings WHERE asset_id = ?").run(assetId);
+    if (this.db.prepare("SELECT 1 FROM asset_mappings WHERE drive_file_id = ?").get(row.drive_file_id)) return;
     this.db.prepare(`INSERT INTO cleanup_jobs (drive_file_id, asset_id, correlation_key, status)
       VALUES (?, ?, ?, 'pending') ON CONFLICT(drive_file_id) DO UPDATE SET
       status = 'pending', asset_id = excluded.asset_id, correlation_key = excluded.correlation_key`)
-      .run(row.drive_file_id, assetId, row.correlation_key);
-    // Retire the mapping atomically. A new edit/session can't link a retired asset,
-    // and upload entrypoints reject this correlation key until the Drive delete settles.
-    this.db.prepare("DELETE FROM asset_mappings WHERE asset_id = ?").run(assetId);
+      .run(row.drive_file_id, assetId, row.remote_key);
   }
 
   async drainCleanupJobs(drive: () => DriveAdapter): Promise<void> {
@@ -124,7 +125,7 @@ export class SqliteSessionRepository {
     const referenced = this.db.prepare(`SELECT 1 FROM original_photos
       WHERE drive_file_id = ? OR correlation_key = ?
       UNION ALL SELECT 1 FROM asset_mappings AS a
-      WHERE (a.drive_file_id = ? OR a.correlation_key = ?) AND (
+      WHERE (a.drive_file_id = ? OR COALESCE(a.content_key, a.correlation_key) = ?) AND (
         a.photo_id IS NOT NULL OR EXISTS (SELECT 1 FROM edits WHERE asset_id = a.asset_id)
         OR EXISTS (SELECT 1 FROM sessions WHERE excel_asset_id = a.asset_id)
       ) LIMIT 1`);
@@ -165,14 +166,14 @@ export class SqliteSessionRepository {
     }));
   }
 
-  async saveAssetMap(asset: AssetRecord, drive: DriveAdapter): Promise<void> {
-    const key = sessionAssetKey(asset.assetId);
+  async saveAssetMap(asset: AssetRecord, drive: DriveAdapter, contentKey?: string): Promise<void> {
+    const key = contentKey ?? sessionAssetKey(asset.assetId);
     const byDatabase = server.photoOverlaySessionUploads ??= new WeakMap();
     let uploads = byDatabase.get(this.db);
     if (!uploads) byDatabase.set(this.db, uploads = new Map());
-    const active = uploads.get(key);
-    if (active) return active;
-    const upload = this.uploadAsset(asset, key, drive);
+    // Wait for the shared upload, then still persist this request's own ID.
+    while (uploads.has(key)) await uploads.get(key);
+    const upload = this.uploadAsset(asset, contentKey, drive);
     uploads.set(key, upload);
     try {
       await upload;
@@ -181,21 +182,26 @@ export class SqliteSessionRepository {
     }
   }
 
-  private async uploadAsset(asset: AssetRecord, key: string, drive: DriveAdapter): Promise<void> {
+  private async uploadAsset(asset: AssetRecord, contentKey: string | undefined, drive: DriveAdapter): Promise<void> {
     const { assetId } = asset;
+    const rowKey = sessionAssetKey(assetId);
+    const key = contentKey ?? rowKey;
     assertNoPendingDriveCleanup(this.db, key, assetId);
     this.db.prepare(`INSERT INTO asset_mappings (asset_id, kind, file_name, mime_type, size_bytes,
-      width, height, upload_state, correlation_key, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)
+      width, height, upload_state, correlation_key, created_at, updated_at, content_key) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?)
       ON CONFLICT(asset_id) DO NOTHING`).run(assetId, asset.kind, asset.fileName, asset.mimeType, asset.size,
-      asset.width, asset.height, key, asset.createdAt, now());
+      asset.width, asset.height, rowKey, asset.createdAt, now(), contentKey ?? null);
     const row = this.db.prepare("SELECT * FROM asset_mappings WHERE asset_id = ?").get(assetId)!;
-    if (row.correlation_key !== key || row.kind !== asset.kind || row.size_bytes !== asset.size || row.mime_type !== asset.mimeType) {
+    if (row.correlation_key !== rowKey || row.content_key !== (contentKey ?? null) || row.kind !== asset.kind ||
+        row.size_bytes !== asset.size || row.mime_type !== asset.mimeType) {
       throw new PersistenceError("conflict", "Mã tài sản đã được dùng cho một tệp khác.");
     }
     if (row.upload_state === "completed" && row.drive_file_id) return;
     this.db.prepare("UPDATE asset_mappings SET upload_state = 'uploading', updated_at = ? WHERE asset_id = ?").run(now(), assetId);
     try {
-      const existing = await drive.findByCorrelationKey?.(key);
+      const mapped = contentKey ? this.db.prepare(`SELECT drive_file_id FROM asset_mappings
+        WHERE content_key = ? AND upload_state = 'completed' AND drive_file_id IS NOT NULL LIMIT 1`).get(contentKey) : undefined;
+      const existing = mapped ? { driveFileId: String(mapped.drive_file_id) } : await drive.findByCorrelationKey?.(key);
       const { driveFileId } = existing ?? await drive.uploadOriginal({
         bytes: new Uint8Array(await asset.blob.arrayBuffer()), mimeType: asset.mimeType, fileName: asset.fileName, correlationKey: key,
       });

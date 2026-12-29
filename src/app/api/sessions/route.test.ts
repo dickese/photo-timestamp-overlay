@@ -1,14 +1,19 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ACCESS_TOKEN_ENV } from "../../../lib/apiAuth";
+import { sessionContentKey } from "../../../lib/contentFingerprint";
+import type { FakeDriveAdapter } from "../../../lib/driveAdapter";
+import { getDriveAdapter } from "../../../lib/persistenceRepository";
 import { closeDefaultDb, DB_PATH_ENV, getDefaultDb } from "../../../lib/sqliteDb";
 import { SqliteSessionRepository } from "../../../lib/sqliteSessionRepository";
 import type { AssetKind, SessionKind } from "../../../types/session";
 import { PATCH, PUT } from "./[id]/[[...resource]]/route";
+import { PUT as putAsset } from "./assets/[id]/content/route";
 import { POST } from "./route";
 
 // Resolve the Next.js aliases to the real modules in Vitest's default configuration.
 vi.mock("@/lib/apiResponse", () => import("../../../lib/apiResponse"));
 vi.mock("@/lib/apiRouteAuth", () => import("../../../lib/apiRouteAuth"));
+vi.mock("@/lib/contentFingerprint", () => import("../../../lib/contentFingerprint"));
 vi.mock("@/lib/persistenceErrors", () => import("../../../lib/persistenceErrors"));
 vi.mock("@/lib/persistenceRepository", () => import("../../../lib/persistenceRepository"));
 vi.mock("@/lib/sessionValidation", () => import("../../../lib/sessionValidation"));
@@ -101,7 +106,7 @@ describe("session route writes", () => {
 
     const folder = { folderNumber: 7, label: "7", addressLines: ["A", "B", "C"] as [string, string, string], missingAddress: false };
     repo.upsertFolder({ ...folder, sessionId: other.id });
-    for (const folderNumber of [7, 8]) {
+    for (const folderNumber of [null, 7, 8]) {
       await expectError(await putEdit(id, "image", folderNumber), 400, "validation_error");
     }
     expect(repo.listEdits(id)).toEqual([]);
@@ -111,7 +116,53 @@ describe("session route writes", () => {
     });
     expect(response.status).toBe(204);
     expect((await putEdit(id, "image", folder.folderNumber)).status).toBe(204);
-    expect(repo.listEdits(id)).toMatchObject([{ assetId: "image", folderNumber: 7 }]);
+    expect(repo.listFolders(id).map(({ folderNumber }) => repo.listEdits(id).filter((item) => item.folderNumber === folderNumber)))
+      .toMatchObject([[{ assetId: "image", folderNumber: 7 }]]);
+  });
+
+  it.each(["image", "excel"] as const)("reuses Drive bytes for a reselected %s with a new asset ID but not for changed bytes", async (kind) => {
+    vi.stubEnv("PHOTO_OVERLAY_DRIVE_MODE", "fake");
+    const drive = getDriveAdapter() as FakeDriveAdapter;
+    const initialUploads = drive.uploadCalls;
+    const mime = kind === "image" ? "image/png" : "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+    const body = new File([`contents-${kind}-A`], "first", { type: mime });
+    const changed = new File([`contents-${kind}-B`], "changed", { type: mime });
+    const key = await sessionContentKey(body, mime, kind);
+    function upload(id: string, file: File, correlationKey: string): Promise<Response> {
+      const form = new FormData();
+      form.set("file", file);
+      form.set("correlationKey", correlationKey);
+      form.set("metadata", JSON.stringify({ assetId: id, kind, mimeType: mime, size: file.size, fileName: file.name,
+        createdAt: timestamp, width: 0, height: 0 }));
+      return putAsset(new Request(`http://localhost/api/sessions/assets/${id}/content`, {
+        method: "PUT", body: form, headers: { Authorization: `Bearer ${accessToken}` },
+      }), { params: Promise.resolve({ id }) });
+    }
+
+    const again = new File([body], "reselected", { type: mime });
+    expect(await sessionContentKey(again, mime, kind)).toBe(key);
+    expect((await upload("first", body, key)).status).toBe(204);
+    expect((await upload("refresh-new-id", again, key)).status).toBe(204);
+    expect(drive.uploadCalls - initialUploads).toBe(1);
+    const lookup = getDefaultDb().prepare("SELECT drive_file_id, content_key FROM asset_mappings WHERE asset_id = ?");
+    expect(lookup.get("refresh-new-id")).toEqual(lookup.get("first"));
+
+    await expectError(await upload("forged", changed, key), 400, "validation_error");
+    expect((await upload("different", changed, await sessionContentKey(changed, mime, kind))).status).toBe(204);
+    expect(lookup.get("different")?.drive_file_id).not.toBe(lookup.get("first")?.drive_file_id);
+    expect(drive.uploadCalls - initialUploads).toBe(2);
+
+    if (kind === "image") {
+      const first = repo.createSession({ kind: "queue", name: "First" });
+      const second = repo.createSession({ kind: "queue", name: "Second" });
+      expect((await putEdit(first.id, "first")).status).toBe(204);
+      expect((await putEdit(second.id, "refresh-new-id")).status).toBe(204);
+      const sharedId = String(lookup.get("first")!.drive_file_id);
+      await repo.deleteSession(first.id, () => drive);
+      expect(drive.listFileIds()).toContain(sharedId);
+      await repo.deleteSession(second.id, () => drive);
+      expect(drive.listFileIds()).not.toContain(sharedId);
+    }
   });
 
   it.each([
@@ -158,13 +209,15 @@ describe("session route writes", () => {
     { kind: "batch", limit: 500 },
   ])("accepts $limit images in a $kind session and rejects one more", async ({ kind, limit }) => {
     const { id } = repo.createSession({ kind, name: "Count boundary" });
+    const folder = kind === "batch" ? 1 : null;
+    if (folder !== null) repo.upsertFolder({ sessionId: id, folderNumber: folder, label: "1", addressLines: ["A", "B", "C"], missingAddress: false });
     for (let index = 0; index <= limit; index += 1) insertAsset(`image-${index}`, "image");
 
     for (let index = 0; index < limit; index += 1) {
-      expect((await putEdit(id, `image-${index}`, null, index)).status).toBe(204);
+      expect((await putEdit(id, `image-${index}`, folder, index)).status).toBe(204);
     }
-    expect((await putEdit(id, "image-0", null, limit - 1)).status).toBe(204);
-    await expectError(await putEdit(id, `image-${limit}`, null, limit), 400, "validation_error");
+    expect((await putEdit(id, "image-0", folder, limit - 1)).status).toBe(204);
+    await expectError(await putEdit(id, `image-${limit}`, folder, limit), 400, "validation_error");
     expect(repo.listEdits(id)).toHaveLength(limit);
 
     expect((await patchSession(id, { imageCount: limit })).status).toBe(200);

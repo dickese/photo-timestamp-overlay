@@ -1,5 +1,6 @@
 import type { AssetMetadata, AssetRecord, CreateSessionInput, EditRecord, FolderRecord, SessionPatch, SessionRecord } from "../types/session";
 import { apiFetch, apiJson, jsonRequest } from "./clientApi";
+import { sessionContentKey } from "./contentFingerprint";
 import { PersistenceError } from "./persistenceErrors";
 
 export type { CreateSessionInput, SessionPatch } from "../types/session";
@@ -60,11 +61,13 @@ export async function deleteSession(id: string): Promise<void> {
 }
 
 export async function saveAsset({ blob, ...metadata }: AssetRecord): Promise<void> {
-  const body = new FormData();
-  body.set("file", blob, metadata.fileName);
-  body.set("metadata", JSON.stringify(metadata));
-  body.set("correlationKey", `session-asset:${metadata.assetId}`);
-  await sessionRequest(() => apiFetch(assetPath(metadata.assetId), { method: "PUT", body }));
+  await sessionRequest(async () => {
+    const body = new FormData();
+    body.set("file", blob, metadata.fileName);
+    body.set("metadata", JSON.stringify(metadata));
+    body.set("correlationKey", await sessionContentKey(blob, metadata.mimeType, metadata.kind));
+    return apiFetch(assetPath(metadata.assetId), { method: "PUT", body });
+  });
 }
 
 export function getAsset(id: string): Promise<AssetRecord | undefined> {

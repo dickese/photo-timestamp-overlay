@@ -76,6 +76,7 @@ export async function PUT(request: Request, { params }: Context) {
     if (resource[0] === "edits") {
       requireSessionInput(typeof body.assetId === "string" && body.assetId.trim().length > 0 && isNonnegativeInt(body.order) &&
         (body.folderNumber === null || isNonnegativeInt(body.folderNumber)) && typeof body.timestampValue === "string", "Metadata ảnh không hợp lệ.");
+      requireSessionInput(session.kind !== "batch" || body.folderNumber !== null, "Ảnh của phiên theo lô phải thuộc một thư mục.");
       requireCompletedSessionAsset(db, body.assetId, "image");
       if (body.folderNumber !== null) {
         requireSessionInput(db.prepare("SELECT 1 FROM folders WHERE session_id = ? AND folder_number = ?").get(id, body.folderNumber),

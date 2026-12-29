@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import { canvasToJpegBlob, canvasToPngBlob, PNG_MIME_TYPE, renderPhotoOverlay } from "@/lib/canvasRenderer";
 import { apiFetch, apiJson, jsonRequest } from "@/lib/clientApi";
-import { originalPhotoCorrelationKey, scheduleCompositionSave, type CompositionDraft as Draft } from "@/lib/compositionDraft";
+import { createCompositionSaveScheduler, originalPhotoCorrelationKey, type CompositionDraft as Draft } from "@/lib/compositionDraft";
 import { newSessionId } from "@/lib/apiSessionRepository";
 import { PersistenceError } from "@/lib/persistenceErrors";
 import { DEFAULT_OVERLAY_CONFIG } from "@/types/overlay";
@@ -122,14 +122,19 @@ export default function CompositionPanel({ decodeImage, formatInputDate, parseIn
     return () => cancelAnimationFrame(frame);
   }, [address, draft, image, parseInputDate]);
 
+  const [saveScheduler] = useState(createCompositionSaveScheduler);
+  useEffect(() => saveScheduler.cancel, [saveScheduler]);
   useEffect(() => {
-    if (!compositionId || !dirty || !validDraft || saving || failed?.draft === draft) return;
-    return scheduleCompositionSave(compositionId, draft, () => setSaving(true), ({ composition }) => {
+    if (!compositionId || !dirty || !validDraft || saving || failed?.draft === draft) {
+      saveScheduler.cancel();
+      return;
+    }
+    saveScheduler.schedule(compositionId, draft, () => setSaving(true), ({ composition }) => {
       setSaved(draft);
       setFailed(null);
       setCatalog((previous) => ({ ...previous, compositions: replaceItem(previous.compositions, composition) }));
     }, (error) => setFailed({ draft, error: message(error) }), () => setSaving(false));
-  }, [compositionId, dirty, draft, failed, saving, validDraft]);
+  }, [compositionId, dirty, draft, failed, saveScheduler, saving, validDraft]);
 
   useEffect(() => {
     if (!dirty) return;

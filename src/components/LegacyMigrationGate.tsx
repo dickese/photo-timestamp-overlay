@@ -45,7 +45,8 @@ export default function LegacyMigrationGate({ children }: { children: ReactNode 
         { method: "POST", body },
       );
       if (!verification?.ok || !verification.cutoverReady) throw new PersistenceError("migration_verification_failed", "Máy chủ chưa xác nhận xác minh thành công.");
-      if (!snapshotHash) throw new PersistenceError("migration_verification_failed", "Máy chủ chưa trả về mã xác nhận bản dữ liệu cũ.");
+      const { targetRevision } = verification;
+      if (!snapshotHash || !targetRevision) throw new PersistenceError("migration_verification_failed", "Máy chủ chưa trả về mã xác nhận dữ liệu di chuyển.");
       verified = true;
       setProgress("Đã xác minh; đang dọn kho dữ liệu cũ…");
       await deleteVerifiedLegacyDatabase(
@@ -56,7 +57,7 @@ export default function LegacyMigrationGate({ children }: { children: ReactNode 
           // Runs after the locked read-side recheck succeeds and before destructive
           // local deletion; the server only then treats migrated rows as final data.
           beforeDelete: async () => {
-            await apiJson("/api/migration/import", jsonRequest("POST", { mode: "finalize", snapshotHash }));
+            await apiJson("/api/migration/import", jsonRequest("POST", { mode: "finalize", snapshotHash, targetRevision }));
           },
         },
       );

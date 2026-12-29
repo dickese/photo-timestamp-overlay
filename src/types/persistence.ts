@@ -174,6 +174,8 @@ export interface MigrationVerifyResult {
   issues: MigrationVerifyIssue[];
   /** Never cut over automatically; caller/operator decides after verifying `ok === true`. */
   cutoverReady: boolean;
+  /** Verified SQLite revision required for cutover; null if verification failed. */
+  targetRevision: string | null;
 }
 
 export interface MigrationRunSummary {

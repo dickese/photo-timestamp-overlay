@@ -1,5 +1,6 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { getAsset, getSession, listSessions, saveAsset, upsertEdit } from "./apiSessionRepository";
+import { sessionContentKey } from "./contentFingerprint";
 import type { AssetMetadata } from "../types/session";
 
 afterEach(() => vi.unstubAllGlobals());
@@ -17,7 +18,7 @@ it("uses multipart with a stable correlation key and reads bytes from the conten
   const [path, init] = fetch.mock.calls[0];
   expect(path).toBe("/api/sessions/assets/a%20b/content");
   expect(init?.method).toBe("PUT");
-  expect((init?.body as FormData).get("correlationKey")).toBe("session-asset:a b");
+  expect((init?.body as FormData).get("correlationKey")).toBe(await sessionContentKey(blob, blob.type, "image"));
   expect(await ((init?.body as FormData).get("file") as File).text()).toBe("original");
   const stored = await getAsset(metadata.assetId);
   expect(stored?.fileName).toBe("ảnh.jpg");

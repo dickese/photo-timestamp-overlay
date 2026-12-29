@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { IDBFactory } from "fake-indexeddb";
 import { describe, expect, it } from "vitest";
 import { FakeDriveAdapter } from "./driveAdapter";
@@ -123,6 +126,100 @@ async function seedLegacyIndexedDb() {
 }
 
 describe("migrationEngine (IndexedDB -> SQLite + Drive)", () => {
+  it.each(["modify", "delete"] as const)("rejects finalize and retains IndexedDB if a session was %s after verification", async (mutation) => {
+    const idb = await seedLegacyIndexedDb();
+    const snapshot = await readIndexedDbSnapshot(idb);
+    const db = openDatabase(":memory:");
+    const drive = new FakeDriveAdapter();
+    try {
+      await migrateSnapshotToSqliteAndDrive(snapshot, db, drive);
+      const verification = await verifyMigration(snapshot, db, drive);
+      expect(verification.cutoverReady).toBe(true);
+      const repo = new SqliteSessionRepository(db);
+      if (mutation === "modify") repo.updateSession(snapshot.sessions[0].id, { name: "Changed backend data" });
+      else await repo.deleteSession(snapshot.sessions[0].id, () => drive);
+      await expect(deleteVerifiedLegacyDatabase(snapshot, () => {}, idb, {
+        beforeDelete: async () => { finalizeMigrationCutover(migrationSnapshotHash(snapshot), verification.targetRevision!, db); },
+      })).rejects.toMatchObject({ code: "conflict" });
+      expect(await readIndexedDbSnapshot(idb)).toEqual(snapshot);
+    } finally { db.close(); }
+  });
+
+  it("recovers an unowned v1 partial import made by 504cbdb without overwriting unrelated sessions", async () => {
+    const idb = await seedLegacyIndexedDb();
+    const snapshot = await readIndexedDbSnapshot(idb);
+    const directory = mkdtempSync(join(tmpdir(), "photo-legacy-v1-"));
+    const path = join(directory, "migration.sqlite");
+    let db = openDatabase(path);
+    const drive = new FakeDriveAdapter();
+    try {
+      // 504cbdb imported metadata in one v1 transaction, without app_settings
+      // ownership, then uploaded the pending assets separately.
+      db.exec(`DROP INDEX idx_asset_mappings_content; DROP INDEX idx_asset_mappings_drive;
+        ALTER TABLE asset_mappings DROP COLUMN content_key; DROP TABLE cleanup_jobs;
+        DELETE FROM schema_migrations WHERE version > 1; PRAGMA user_version = 1;`);
+      const [session] = snapshot.sessions;
+      db.prepare(`INSERT INTO sessions VALUES (?, 'Old name', ?, ?, ?, ?, NULL, NULL, ?)`).run(
+        session.id, session.kind, session.createdAt, session.updatedAt, session.imageCount, session.excelAssetId!);
+      const unrelated = new SqliteSessionRepository(db).createSession({ kind: "batch", name: "Native session" });
+      for (const folder of snapshot.folders) db.prepare("INSERT INTO folders VALUES (?, ?, 'Old label', ?, 1)")
+        .run(folder.sessionId, folder.folderNumber, JSON.stringify(folder.addressLines));
+      for (const edit of snapshot.edits) db.prepare("INSERT INTO edits VALUES (?, ?, 9, ?, 'old timestamp', ?)")
+        .run(edit.sessionId, edit.assetId, edit.folderNumber, JSON.stringify(edit.addressLines));
+      for (const asset of snapshot.assets) {
+        const key = `idb-asset:${asset.assetId}`;
+        if (asset.kind === "image") db.prepare(`INSERT INTO original_photos (id, mime_type, size_bytes, width, height,
+          upload_state, correlation_key, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?)`)
+          .run(asset.assetId, asset.mimeType, asset.size, asset.width, asset.height, key, asset.createdAt, asset.createdAt);
+        db.prepare(`INSERT INTO asset_mappings (asset_id, photo_id, kind, file_name, mime_type, size_bytes, width, height,
+          upload_state, correlation_key, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)`)
+          .run(asset.assetId, asset.kind === "image" ? asset.assetId : null, asset.kind, asset.fileName, asset.mimeType,
+            asset.size, asset.width, asset.height, key, asset.createdAt, asset.createdAt);
+      }
+      expect(db.prepare("SELECT * FROM app_settings").all()).toEqual([]);
+      db.close();
+      db = openDatabase(path);
+      expect((await migrateSnapshotToSqliteAndDrive(snapshot, db, drive)).assetsFailed).toEqual([]);
+      const verification = await verifyMigration(snapshot, db, drive);
+      expect(verification.cutoverReady).toBe(true);
+      const repo = new SqliteSessionRepository(db);
+      expect(repo.getSession(unrelated.id)).toEqual(unrelated);
+      expect(repo.listEdits(session.id)).toEqual(snapshot.edits);
+      expect(repo.listFolders(session.id)).toEqual(snapshot.folders);
+      await deleteVerifiedLegacyDatabase(snapshot, () => {}, idb, {
+        beforeDelete: async () => { finalizeMigrationCutover(migrationSnapshotHash(snapshot), verification.targetRevision!, db); },
+      });
+      expect(await hasLegacySessionDatabase(idb)).toBe(false);
+    } finally {
+      db.close();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("does not claim an unmarked session with a newer backend edit", async () => {
+    const db = openDatabase(":memory:");
+    const drive = new FakeDriveAdapter();
+    try {
+      const snapshot = { sessions: [{ id: "old-id", name: "Legacy", kind: "queue" as const, imageCount: 0,
+        createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:00Z" }], assets: [], folders: [], edits: [] };
+      db.prepare(`INSERT INTO sessions (id, name, kind, created_at, updated_at, image_count)
+        VALUES (?, 'Active backend', 'queue', ?, '2026-01-02T00:00:00Z', 0)`).run(snapshot.sessions[0].id, snapshot.sessions[0].createdAt);
+      await migrateSnapshotToSqliteAndDrive(snapshot, db, drive);
+      expect((await verifyMigration(snapshot, db, drive)).cutoverReady).toBe(false);
+      expect(new SqliteSessionRepository(db).getSession("old-id")?.name).toBe("Active backend");
+    } finally { db.close(); }
+  });
+
+  it("does not treat a corrupt marker as an unmarked v1 attempt", async () => {
+    const db = openDatabase(":memory:");
+    const snapshot = await readIndexedDbSnapshot(await seedLegacyIndexedDb());
+    try {
+      db.prepare("INSERT INTO app_settings VALUES (?, 'not JSON', ?)").run(LEGACY_MIGRATION_STATE_KEY, snapshot.sessions[0].updatedAt);
+      await expect(migrateSnapshotToSqliteAndDrive(snapshot, db, new FakeDriveAdapter())).rejects.toMatchObject({ code: "conflict" });
+      expect(new SqliteSessionRepository(db).listSessions()).toEqual([]);
+    } finally { db.close(); }
+  });
+
   it("migrates seeded IndexedDB data, verifies counts/FKs/metadata/bytes, and is idempotent on re-run", async () => {
     const idb = await seedLegacyIndexedDb();
     const snapshot = await readIndexedDbSnapshot(idb);
@@ -385,7 +482,7 @@ describe("migrationEngine (IndexedDB -> SQLite + Drive)", () => {
     await deleteVerifiedLegacyDatabase(snapshotB, () => {}, idb, {
       beforeDelete: async () => {
         order.push("finalize");
-        const state = finalizeMigrationCutover(migrationSnapshotHash(snapshotB), db);
+        const state = finalizeMigrationCutover(migrationSnapshotHash(snapshotB), verifiedB.targetRevision!, db);
         expect(state.status).toBe("finalized");
       },
     });
@@ -410,10 +507,11 @@ describe("migrationEngine (IndexedDB -> SQLite + Drive)", () => {
 
     const snapshotHash = migrationSnapshotHash(snapshot);
     // Finalization requires a verified matching snapshot (wrong hash/unverified rejected).
-    expect(() => finalizeMigrationCutover("0".repeat(64), db)).toThrow(/xác minh/);
-    const finalized = finalizeMigrationCutover(snapshotHash, db);
+    expect(() => finalizeMigrationCutover("0".repeat(64), verified.targetRevision!, db)).toThrow(/xác minh/);
+    expect(() => finalizeMigrationCutover(snapshotHash, "0".repeat(64), db)).toThrow(/xác minh/);
+    const finalized = finalizeMigrationCutover(snapshotHash, verified.targetRevision!, db);
     expect(finalized.status).toBe("finalized");
-    expect(finalizeMigrationCutover(snapshotHash, db).status).toBe("finalized");
+    expect(finalizeMigrationCutover(snapshotHash, verified.targetRevision!, db).status).toBe("finalized");
 
     // Simulate active backend edits after finalization/cutover.
     sessions.updateSession("legacy-session", { name: "Active backend edit", imageCount: 7 });
@@ -476,14 +574,15 @@ describe("migrationEngine (IndexedDB -> SQLite + Drive)", () => {
     const drive = new FakeDriveAdapter();
     const sessions = new SqliteSessionRepository(db);
     await migrateSnapshotToSqliteAndDrive(snapshot, db, drive);
-    expect((await verifyMigration(snapshot, db, drive)).cutoverReady).toBe(true);
+    const initialVerification = await verifyMigration(snapshot, db, drive);
+    expect(initialVerification.cutoverReady).toBe(true);
     const snapshotHash = migrationSnapshotHash(snapshot);
 
     // The browser sends the cutover ack; the server persists finalization but the
     // response is lost, so the browser keeps IndexedDB instead of deleting it.
     await expect(deleteVerifiedLegacyDatabase(snapshot, () => {}, idb, {
       beforeDelete: async () => {
-        expect(finalizeMigrationCutover(snapshotHash, db).status).toBe("finalized");
+        expect(finalizeMigrationCutover(snapshotHash, initialVerification.targetRevision!, db).status).toBe("finalized");
         throw new PersistenceError("transient_network", "finalize response lost");
       },
     })).rejects.toThrow(/finalize response lost/);
@@ -509,7 +608,7 @@ describe("migrationEngine (IndexedDB -> SQLite + Drive)", () => {
     // Re-sending the ack is idempotent and completes local deletion.
     await deleteVerifiedLegacyDatabase(snapshot, () => {}, idb, {
       beforeDelete: async () => {
-        expect(finalizeMigrationCutover(snapshotHash, db).status).toBe("finalized");
+        expect(finalizeMigrationCutover(snapshotHash, verified.targetRevision!, db).status).toBe("finalized");
       },
     });
     expect(await hasLegacySessionDatabase(idb)).toBe(false);

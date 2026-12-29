@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { DEFAULT_OVERLAY_CONFIG } from "../types/overlay";
-import { originalPhotoCorrelationKey, scheduleCompositionSave } from "./compositionDraft";
+import { createCompositionSaveScheduler, originalPhotoCorrelationKey } from "./compositionDraft";
 import { FakeDriveAdapter, type DriveUploadInput } from "./driveAdapter";
 import { PersistenceError } from "./persistenceErrors";
 import { PersistenceRepository } from "./persistenceRepository";
@@ -51,14 +51,13 @@ it("sends exactly one PATCH with the last draft 400 ms after rapid edits", async
   const error = vi.fn();
   const draft = { photoId: "photo", addressId: "address", overlayTimestamp: "2026-12-29T10:00:00", overlayConfig: DEFAULT_OVERLAY_CONFIG };
   const finalDraft = { ...draft, addressId: "final-address", overlayTimestamp: "2026-12-29T11:00:00" };
-  const schedule = (value: typeof draft) => scheduleCompositionSave("composition-id", value, vi.fn(), saved, error, vi.fn());
+  const scheduler = createCompositionSaveScheduler();
+  const schedule = (value: typeof draft) => scheduler.schedule("composition-id", value, vi.fn(), saved, error, vi.fn());
 
-  const cancelFirst = schedule(draft);
+  schedule(draft);
   await vi.advanceTimersByTimeAsync(100);
-  cancelFirst();
-  const cancelSecond = schedule({ ...draft, addressId: "intermediate" });
+  schedule({ ...draft, addressId: "intermediate" });
   await vi.advanceTimersByTimeAsync(100);
-  cancelSecond();
   schedule(finalDraft);
   await vi.advanceTimersByTimeAsync(399);
   expect(fetchMock).not.toHaveBeenCalled();

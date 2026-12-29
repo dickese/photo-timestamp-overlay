@@ -1394,17 +1394,19 @@ function BackendOverlayEditor() {
     }
 
     const sessionId = activeSessionIdRef.current;
-    if (sessionId && removed.assetId) {
-      const removedAssetId = removed.assetId;
+    const removedAssetId = removed.assetId ?? removed.upload?.assetId;
+    if (sessionId && removedAssetId) {
       const removedIndex = index;
-      void (async () => {
+      // A pending item can already have a PUT /edits in flight. Delete its
+      // planned asset ID after the add/retry chain settles, not before the PUT.
+      addChainRef.current = addChainRef.current.then(async () => {
         try {
           await deleteEdit(sessionId, removedAssetId);
           // Renumber the edits that followed the removed image so stored
           // order matches the visible queue order again.
           for (
             let order = removedIndex;
-            order < itemsRef.current.length;
+            activeSessionIdRef.current === sessionId && order < itemsRef.current.length;
             order += 1
           ) {
             const shifted = itemsRef.current[order];
@@ -1424,15 +1426,17 @@ function BackendOverlayEditor() {
               ],
             });
           }
-          await updateSession(sessionId, {
-            imageCount: itemsRef.current.length,
-          });
+          if (activeSessionIdRef.current === sessionId) {
+            await updateSession(sessionId, {
+              imageCount: itemsRef.current.filter((item) => item.assetId).length,
+            });
+          }
           await refreshQueueSessions();
         } catch (cause) {
           console.error("Removing queue edit failed:", cause);
           reportStorageError(cause);
         }
-      })();
+      });
     }
   }
 

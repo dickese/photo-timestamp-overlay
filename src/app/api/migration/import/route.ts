@@ -82,8 +82,9 @@ export async function POST(request: Request) {
       let body: unknown;
       try { body = await request.json(); } catch { throw new PersistenceError("validation_error", "Nội dung yêu cầu JSON không hợp lệ."); }
       requireSessionInput(isRecord(body) && body.mode === "finalize" && typeof body.snapshotHash === "string" &&
-        /^[0-9a-f]{64}$/.test(body.snapshotHash), "Yêu cầu hoàn tất chuyển đổi không hợp lệ.");
-      const migration = finalizeMigrationCutover(body.snapshotHash, getDefaultDb());
+        /^[0-9a-f]{64}$/.test(body.snapshotHash) && typeof body.targetRevision === "string" &&
+        /^[0-9a-f]{64}$/.test(body.targetRevision), "Yêu cầu hoàn tất chuyển đổi không hợp lệ.");
+      const migration = finalizeMigrationCutover(body.snapshotHash, body.targetRevision, getDefaultDb());
       return NextResponse.json({ finalized: true, status: migration.status, snapshotHash: body.snapshotHash });
     }
     const snapshot = await parseSnapshot(request);
