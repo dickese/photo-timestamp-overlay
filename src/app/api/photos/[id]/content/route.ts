@@ -2,7 +2,7 @@ import { connection } from "next/server";
 import { apiErrorResponse } from "@/lib/apiResponse";
 import { PersistenceError } from "@/lib/persistenceErrors";
 import {
-  createConfiguredDriveAdapter,
+  getDriveAdapter,
   getDefaultRepository,
 } from "@/lib/persistenceRepository";
 
@@ -28,7 +28,7 @@ export async function GET(
       );
     }
 
-    const drive = createConfiguredDriveAdapter(repo);
+    const drive = getDriveAdapter(repo);
     const { bytes, mimeType } = await drive.downloadOriginal(photo.driveFileId);
 
     return new Response(Buffer.from(bytes), {
@@ -37,6 +37,8 @@ export async function GET(
         "Content-Type": photo.mimeType || mimeType || "application/octet-stream",
         "Content-Length": String(bytes.byteLength),
         "Cache-Control": "private, no-store",
+        "X-Content-Type-Options": "nosniff",
+        "Content-Disposition": "attachment",
       },
     });
   } catch (error) {

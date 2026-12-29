@@ -1,38 +1,46 @@
-import "fake-indexeddb/auto";
-import { afterEach, describe, expect, it } from "vitest";
+import { IDBFactory } from "fake-indexeddb";
+import { describe, expect, it } from "vitest";
 import { FakeDriveAdapter } from "./driveAdapter";
 import {
   migrateSnapshotToSqliteAndDrive,
-  readIndexedDbSnapshot,
   verifyMigration,
 } from "./migrationEngine";
 import { PersistenceError } from "./persistenceErrors";
-import {
-  createSession,
-  deleteSession,
-  saveAsset,
-  upsertEdit,
-  upsertFolder,
-} from "./sessionRepository";
+import { deleteVerifiedLegacyDatabase, hasLegacySessionDatabase, readIndexedDbSnapshot, SESSION_DB_NAME } from "./legacySessionSnapshot";
 import { openDatabase } from "./sqliteDb";
-
-const createdSessions: string[] = [];
-
-afterEach(async () => {
-  for (const id of createdSessions.splice(0)) {
-    await deleteSession(id).catch(() => undefined);
-  }
-});
+import { SqliteSessionRepository } from "./sqliteSessionRepository";
 
 async function seedLegacyIndexedDb() {
-  const session = await createSession({
+  const timestamp = "2026-12-20T00:00:00.000Z";
+  const session = {
+    id: "legacy-session",
     kind: "batch",
     name: "Batch Migration Test",
     settings: { stepMinutes: 5 },
     excelInfo: { rows: 1 },
     excelAssetId: "asset-excel-1",
+    imageCount: 2,
+    createdAt: timestamp,
+    updatedAt: timestamp,
+  };
+  const idb = new IDBFactory();
+  const db = await new Promise<IDBDatabase>((resolve, reject) => {
+    const request = idb.open(SESSION_DB_NAME, 1);
+    request.onupgradeneeded = () => {
+      request.result.createObjectStore("sessions", { keyPath: "id" });
+      request.result.createObjectStore("assets", { keyPath: "assetId" });
+      request.result.createObjectStore("edits", { keyPath: ["sessionId", "assetId"] });
+      request.result.createObjectStore("folders", { keyPath: ["sessionId", "folderNumber"] });
+    };
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
   });
-  createdSessions.push(session.id);
+  const tx = db.transaction(["sessions", "assets", "edits", "folders"], "readwrite");
+  const done = new Promise<void>((resolve, reject) => {
+    tx.oncomplete = () => resolve();
+    tx.onabort = () => reject(tx.error);
+  });
+  tx.objectStore("sessions").put(session);
 
   const img1 = new Blob(["image-bytes-one"], { type: "image/jpeg" });
   const img2 = new Blob(["image-bytes-two"], { type: "image/png" });
@@ -40,7 +48,7 @@ async function seedLegacyIndexedDb() {
     type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
   });
 
-  await saveAsset({
+  tx.objectStore("assets").put({
     assetId: "asset-img-1",
     blob: img1,
     mimeType: "image/jpeg",
@@ -51,7 +59,7 @@ async function seedLegacyIndexedDb() {
     kind: "image",
     createdAt: "2026-12-20T00:00:00.000Z",
   });
-  await saveAsset({
+  tx.objectStore("assets").put({
     assetId: "asset-img-2",
     blob: img2,
     mimeType: "image/png",
@@ -62,7 +70,7 @@ async function seedLegacyIndexedDb() {
     kind: "image",
     createdAt: "2026-12-20T00:01:00.000Z",
   });
-  await saveAsset({
+  tx.objectStore("assets").put({
     assetId: "asset-excel-1",
     blob: xls,
     mimeType:
@@ -75,7 +83,7 @@ async function seedLegacyIndexedDb() {
     createdAt: "2026-12-20T00:02:00.000Z",
   });
 
-  await upsertFolder({
+  tx.objectStore("folders").put({
     sessionId: session.id,
     folderNumber: 1,
     label: "1",
@@ -83,7 +91,7 @@ async function seedLegacyIndexedDb() {
     missingAddress: false,
   });
 
-  await upsertEdit({
+  tx.objectStore("edits").put({
     sessionId: session.id,
     assetId: "asset-img-1",
     order: 0,
@@ -91,7 +99,7 @@ async function seedLegacyIndexedDb() {
     timestampValue: "2026-12-20T08:00:00",
     addressLines: ["10 Đường A", "Phường B", "Hà Nội"],
   });
-  await upsertEdit({
+  tx.objectStore("edits").put({
     sessionId: session.id,
     assetId: "asset-img-2",
     order: 1,
@@ -100,15 +108,19 @@ async function seedLegacyIndexedDb() {
     addressLines: ["10 Đường A", "Phường B", "Hà Nội"],
   });
 
-  return session;
+  await done;
+  db.close();
+  return idb;
 }
 
 describe("migrationEngine (IndexedDB -> SQLite + Drive)", () => {
   it("migrates seeded IndexedDB data, verifies counts/FKs/metadata/bytes, and is idempotent on re-run", async () => {
-    await seedLegacyIndexedDb();
-    const snapshot = await readIndexedDbSnapshot();
+    const idb = await seedLegacyIndexedDb();
+    const snapshot = await readIndexedDbSnapshot(idb);
     const db = openDatabase(":memory:");
     const drive = new FakeDriveAdapter();
+    const sessions = new SqliteSessionRepository(db);
+    sessions.createSession({ kind: "queue", name: "Existing backend data" });
 
     const firstRun = await migrateSnapshotToSqliteAndDrive(snapshot, db, drive);
     expect(firstRun.assetsFailed).toHaveLength(0);
@@ -133,13 +145,18 @@ describe("migrationEngine (IndexedDB -> SQLite + Drive)", () => {
     const verified2 = await verifyMigration(snapshot, db, drive);
     expect(verified2.ok).toBe(true);
     expect(verified2.orphanAssetMaps).toBe(0);
+    expect(sessions.listSessions()).toHaveLength(2);
+    expect(await hasLegacySessionDatabase(idb)).toBe(true);
+    await deleteVerifiedLegacyDatabase(snapshot, () => { throw new Error("Unexpected cutover block"); }, idb);
+    expect(await hasLegacySessionDatabase(idb)).toBe(false);
+    expect(await idb.databases()).toEqual([]);
 
     db.close();
   });
 
   it("resumes cleanly after partial upload failure without duplicating already uploaded files", async () => {
-    await seedLegacyIndexedDb();
-    const snapshot = await readIndexedDbSnapshot();
+    const idb = await seedLegacyIndexedDb();
+    const snapshot = await readIndexedDbSnapshot(idb);
     const db = openDatabase(":memory:");
 
     let shouldFailMiddleAsset = true;
@@ -164,6 +181,7 @@ describe("migrationEngine (IndexedDB -> SQLite + Drive)", () => {
     const verifyDuringFailure = await verifyMigration(snapshot, db, drive);
     expect(verifyDuringFailure.ok).toBe(false);
     expect(verifyDuringFailure.cutoverReady).toBe(false);
+    expect(await readIndexedDbSnapshot(idb)).toMatchObject({ sessions: snapshot.sessions, edits: snapshot.edits });
 
     // Retry resumes only the failed asset; total Drive files remains 3.
     const resumeRun = await migrateSnapshotToSqliteAndDrive(snapshot, db, drive);
@@ -178,5 +196,13 @@ describe("migrationEngine (IndexedDB -> SQLite + Drive)", () => {
     expect(verifiedAfterResume.readableDriveFiles).toBe(3);
 
     db.close();
+  });
+
+  it("retains the source if a legacy writer changed metadata after verification", async () => {
+    const idb = await seedLegacyIndexedDb();
+    const snapshot = await readIndexedDbSnapshot(idb);
+    snapshot.sessions[0].name = "stale copy";
+    await expect(deleteVerifiedLegacyDatabase(snapshot, () => {}, idb)).rejects.toThrow(/vừa thay đổi/);
+    expect((await readIndexedDbSnapshot(idb)).sessions[0].name).toBe("Batch Migration Test");
   });
 });

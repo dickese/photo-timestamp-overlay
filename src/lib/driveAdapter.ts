@@ -321,8 +321,11 @@ export class GoogleDriveAdapter implements DriveAdapter {
     init: RequestInit,
     context: string,
   ): Promise<Response> {
+    // A lost response to files.create does not mean that no file was created.
+    // Let the repository reconcile by correlation key before another POST.
+    const retries = init.method === "POST" ? 0 : this.maxRetries;
     let lastError: PersistenceError | null = null;
-    for (let attempt = 0; attempt <= this.maxRetries; attempt++) {
+    for (let attempt = 0; attempt <= retries; attempt++) {
       const token = await this.getAccessToken(attempt > 0 && lastError?.code === "auth_revoked");
       const headers = new Headers(init.headers);
       headers.set("Authorization", `Bearer ${token}`);
@@ -336,7 +339,7 @@ export class GoogleDriveAdapter implements DriveAdapter {
           `Lỗi mạng khi ${context}.`,
           { cause: error },
         );
-        if (attempt < this.maxRetries) {
+        if (attempt < retries) {
           await this.sleepWithJitter(attempt);
           continue;
         }
@@ -351,7 +354,7 @@ export class GoogleDriveAdapter implements DriveAdapter {
       if (
         (classified.code === "rate_limited" ||
           classified.code === "transient_network") &&
-        attempt < this.maxRetries
+        attempt < retries
       ) {
         lastError = classified;
         await this.sleepWithJitter(attempt);

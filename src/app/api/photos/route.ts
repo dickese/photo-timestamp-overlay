@@ -2,7 +2,7 @@ import { connection, type NextRequest, NextResponse } from "next/server";
 import { apiErrorResponse, parseOptionalLimit } from "@/lib/apiResponse";
 import { PersistenceError } from "@/lib/persistenceErrors";
 import {
-  createConfiguredDriveAdapter,
+  getDriveAdapter,
   getDefaultRepository,
 } from "@/lib/persistenceRepository";
 
@@ -72,7 +72,7 @@ export async function POST(request: Request): Promise<NextResponse> {
     }
 
     const bytes = new Uint8Array(await file.arrayBuffer());
-    const drive = createConfiguredDriveAdapter(repo);
+    const drive = getDriveAdapter(repo);
     const { photo, uploaded } = await repo.uploadOriginalPhotoIdempotent(
       {
         id,

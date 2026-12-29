@@ -281,6 +281,24 @@ describe("persistenceRepository (SQLite)", () => {
     db.close();
   });
 
+  it("shares one upload for concurrent requests with the same correlation key", async () => {
+    const { db, repo } = createTestRepo();
+    const drive = new FakeDriveAdapter();
+    const input = { bytes: new Uint8Array([1, 2, 3]), mimeType: "image/jpeg", correlationKey: "concurrent-photo" };
+    try {
+      const [first, retry] = await Promise.all([
+        repo.uploadOriginalPhotoIdempotent(input, drive),
+        new PersistenceRepository(db).uploadOriginalPhotoIdempotent(input, drive),
+      ]);
+      expect(first.uploaded).toBe(true);
+      expect(retry.uploaded).toBe(false);
+      expect(first.photo).toEqual(retry.photo);
+      expect(drive.uploadCalls).toBe(1);
+    } finally {
+      db.close();
+    }
+  });
+
   it("maps Drive HTTP error statuses to distinct PersistenceError codes and rejects missing Google config", () => {
     expect(
       classifyDriveHttpError(401, "invalid_grant", "refresh").code,

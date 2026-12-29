@@ -23,6 +23,7 @@ import type {
 } from "../types/persistence";
 import {
   type DriveAdapter,
+  FakeDriveAdapter,
   GoogleDriveAdapter,
 } from "./driveAdapter";
 import {
@@ -357,17 +358,30 @@ export class PersistenceRepository {
    * 5. Record typed failure codes/messages on error so subsequent retries recover cleanly.
    */
   async uploadOriginalPhotoIdempotent(
-    input: {
-      bytes: Uint8Array;
-      mimeType: string;
-      fileName?: string;
-      width?: number | null;
-      height?: number | null;
-      correlationKey: string;
-      id?: string;
-    },
+    input: OriginalPhotoUpload,
     drive: DriveAdapter,
-  ): Promise<{ photo: OriginalPhoto; uploaded: boolean }> {
+  ): Promise<OriginalPhotoUploadResult> {
+    let uploads = uploadState.photoOverlayPhotoUploads?.get(this.db);
+    if (!uploads) {
+      uploads = new Map();
+      (uploadState.photoOverlayPhotoUploads ??= new WeakMap()).set(this.db, uploads);
+    }
+    const key = input.correlationKey.trim();
+    const current = uploads.get(key);
+    if (current) return { photo: (await current).photo, uploaded: false };
+    const upload = this.uploadPhoto(input, drive);
+    uploads.set(key, upload);
+    try {
+      return await upload;
+    } finally {
+      uploads.delete(key);
+    }
+  }
+
+  private async uploadPhoto(
+    input: OriginalPhotoUpload,
+    drive: DriveAdapter,
+  ): Promise<OriginalPhotoUploadResult> {
     const { photo: initial } = this.getOrCreateOriginalPhoto({
       id: input.id,
       mimeType: input.mimeType,
@@ -825,10 +839,27 @@ export function getDefaultRepository(): PersistenceRepository {
  * Resolves the active Drive adapter for server Route Handlers.
  * Fails explicitly with `config_error` when OAuth credentials are missing.
  */
-export function createConfiguredDriveAdapter(
-  repo: PersistenceRepository = getDefaultRepository(),
-): DriveAdapter {
-  const encryptedFromDb = repo.getRawEncryptedRefreshToken();
+interface OriginalPhotoUpload {
+  bytes: Uint8Array;
+  mimeType: string;
+  fileName?: string;
+  width?: number | null;
+  height?: number | null;
+  correlationKey: string;
+  id?: string;
+}
+
+type OriginalPhotoUploadResult = { photo: OriginalPhoto; uploaded: boolean };
+const uploadState = globalThis as typeof globalThis & {
+  photoOverlayPhotoUploads?: WeakMap<DatabaseSync, Map<string, Promise<OriginalPhotoUploadResult>>>;
+  photoOverlayFakeDrive?: FakeDriveAdapter;
+};
+
+export function getDriveAdapter(repo?: PersistenceRepository): DriveAdapter {
+  const mode = process.env.PHOTO_OVERLAY_DRIVE_MODE ?? "google";
+  if (mode === "fake") return (uploadState.photoOverlayFakeDrive ??= new FakeDriveAdapter());
+  if (mode !== "google") throw new PersistenceError("config_error", "PHOTO_OVERLAY_DRIVE_MODE phải là google hoặc fake.");
+  const encryptedFromDb = (repo ?? getDefaultRepository()).getRawEncryptedRefreshToken();
   return new GoogleDriveAdapter({
     encryptedRefreshToken: encryptedFromDb ?? undefined,
   });

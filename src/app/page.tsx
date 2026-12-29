@@ -11,15 +11,15 @@ export default function Home() {
                 className="size-1.5 rounded-full bg-emerald-500"
                 aria-hidden="true"
               />
-              100% client-side
+              Canvas · SQLite · Drive
             </p>
             <h1 className="text-3xl font-semibold tracking-[-0.03em] text-stone-950 sm:text-4xl lg:text-[2.75rem]">
               Photo Timestamp Overlay
             </h1>
             <p className="mt-3 max-w-xl text-sm leading-6 text-stone-600 sm:text-base">
               Chèn thời gian và địa chỉ vào ảnh theo khung chuẩn 960 × 1280, xem
-              trước tức thì và tải về JPG chất lượng cao. Ảnh không rời khỏi
-              trình duyệt của bạn.
+              trước tức thì và tải về JPG chất lượng cao. Ảnh gốc đã lưu được
+              lưu trên Drive qua máy chủ; ảnh overlay được tạo trên trình duyệt.
             </p>
           </div>
 
@@ -47,8 +47,7 @@ export default function Home() {
 
         <footer className="flex flex-col gap-1 border-t border-stone-200 pt-5 text-xs text-stone-500 sm:flex-row sm:items-center sm:justify-between">
           <p>
-            Hàng đợi nhiều ảnh · xuất ZIP · bốn dòng overlay · không có backend;
-            mọi xử lý diễn ra cục bộ trong trình duyệt.
+            Hàng đợi nhiều ảnh · xuất ZIP · bốn dòng overlay · lưu phiên qua SQLite và Drive.
           </p>
           <p>Next.js · Canvas 2D · Tailwind CSS</p>
         </footer>

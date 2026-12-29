@@ -51,7 +51,9 @@ import {
   updateSession,
   upsertEdit,
   upsertFolder,
-} from "@/lib/sessionRepository";
+} from "@/lib/apiSessionRepository";
+import CompositionPanel from "@/components/CompositionPanel";
+import LegacyMigrationGate from "@/components/LegacyMigrationGate";
 import type { SessionRecord } from "@/types/session";
 import { readXlsxSheets } from "@/lib/xlsxReader";
 
@@ -662,6 +664,10 @@ function describeBatchExportError(cause: unknown): string {
 }
 
 export default function OverlayEditor() {
+  return <LegacyMigrationGate><BackendOverlayEditor /></LegacyMigrationGate>;
+}
+
+function BackendOverlayEditor() {
   const [items, setItems] = useState<QueueItem[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   // Form values used only while the queue is empty; once an item is added,
@@ -2066,6 +2072,12 @@ export default function OverlayEditor() {
 
   return (
     <>
+      <CompositionPanel
+        decodeImage={decodeImageFile}
+        formatInputDate={toDateTimeLocalValue}
+        parseInputDate={parseDateTimeLocalValue}
+        downloadName={buildDownloadFilename}
+      />
       <section className="grid gap-6 lg:grid-cols-[minmax(0,1.2fr)_minmax(340px,0.8fr)] lg:items-start">
       <div
         onDragOver={handleDragOver}

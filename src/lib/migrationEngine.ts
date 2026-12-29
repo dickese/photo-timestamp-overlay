@@ -2,22 +2,15 @@
  * IndexedDB (`photo-overlay-sessions`) -> SQLite + Drive migration engine (FEAT-005).
  *
  * Implements:
- * 1. `readIndexedDbSnapshot()` — read-only export matching FEAT-003 store names/shapes
- *    (`sessions`, `assets`, `edits`, `folders`). Never modifies or deletes IndexedDB.
- * 2. `migrateSnapshotToSqliteAndDrive()` — imports session/folder/edit metadata
+ * 1. `migrateSnapshotToSqliteAndDrive()` — imports session/folder/edit metadata
  *    preserving IDs, maps assets into SQLite (`asset_mappings` + `original_photos`
  *    for images), and uploads asset bytes via the injected `DriveAdapter`
  *    idempotently and resumable across restarts/partial failures.
- * 3. `verifyMigration()` — verifies record counts, FK integrity, metadata parity,
+ * 2. `verifyMigration()` — verifies record counts, FK integrity, metadata parity,
  *    orphan detection, and Drive readability. Never performs automatic cutover.
  */
 import type { DatabaseSync } from "node:sqlite";
-import type {
-  AssetRecord,
-  EditRecord,
-  FolderRecord,
-  SessionRecord,
-} from "../types/session";
+import type { IndexedDbMigrationSnapshot } from "./legacySessionSnapshot";
 import type {
   MigrationRunSummary,
   MigrationVerifyIssue,
@@ -27,103 +20,7 @@ import type {
 import type { DriveAdapter } from "./driveAdapter";
 import { isPersistenceError, toPersistenceError } from "./persistenceErrors";
 import { PersistenceRepository } from "./persistenceRepository";
-import {
-  SESSION_DB_NAME,
-  SESSION_DB_VERSION,
-} from "./sessionRepository";
 import { withTransaction } from "./sqliteDb";
-
-const STORE_SESSIONS = "sessions";
-const STORE_ASSETS = "assets";
-const STORE_EDITS = "edits";
-const STORE_FOLDERS = "folders";
-
-export interface IndexedDbMigrationSnapshot {
-  sessions: SessionRecord[];
-  assets: AssetRecord[];
-  edits: EditRecord[];
-  folders: FolderRecord[];
-}
-
-function requestToPromise<T>(request: IDBRequest<T>): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () =>
-      reject(request.error ?? new Error("IndexedDB request failed"));
-  });
-}
-
-function transactionDone(tx: IDBTransaction): Promise<void> {
-  return new Promise<void>((resolve, reject) => {
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error ?? new Error("IndexedDB transaction failed"));
-    tx.onabort = () => reject(tx.error ?? new Error("IndexedDB transaction aborted"));
-  });
-}
-
-/**
- * Reads all four stores from the existing IndexedDB `photo-overlay-sessions`
- * database in read-only mode. Safe to call repeatedly before cutover.
- */
-export async function readIndexedDbSnapshot(
-  idb: IDBFactory | undefined = globalThis.indexedDB,
-  dbName = SESSION_DB_NAME,
-  dbVersion = SESSION_DB_VERSION,
-): Promise<IndexedDbMigrationSnapshot> {
-  if (!idb) {
-    throw toPersistenceError(
-      new Error("IndexedDB is unavailable"),
-      "config_error",
-      "mở IndexedDB nguồn để migrate",
-    );
-  }
-
-  const db = await new Promise<IDBDatabase>((resolve, reject) => {
-    const request = idb.open(dbName, dbVersion);
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error ?? new Error("Cannot open IndexedDB"));
-  });
-
-  try {
-    const storeNames = [
-      STORE_SESSIONS,
-      STORE_ASSETS,
-      STORE_EDITS,
-      STORE_FOLDERS,
-    ].filter((name) => db.objectStoreNames.contains(name));
-
-    if (storeNames.length === 0) {
-      return { sessions: [], assets: [], edits: [], folders: [] };
-    }
-
-    const tx = db.transaction(storeNames, "readonly");
-    const done = transactionDone(tx);
-
-    const sessions = db.objectStoreNames.contains(STORE_SESSIONS)
-      ? await requestToPromise<SessionRecord[]>(
-          tx.objectStore(STORE_SESSIONS).getAll(),
-        )
-      : [];
-    const assets = db.objectStoreNames.contains(STORE_ASSETS)
-      ? await requestToPromise<AssetRecord[]>(
-          tx.objectStore(STORE_ASSETS).getAll(),
-        )
-      : [];
-    const edits = db.objectStoreNames.contains(STORE_EDITS)
-      ? await requestToPromise<EditRecord[]>(tx.objectStore(STORE_EDITS).getAll())
-      : [];
-    const folders = db.objectStoreNames.contains(STORE_FOLDERS)
-      ? await requestToPromise<FolderRecord[]>(
-          tx.objectStore(STORE_FOLDERS).getAll(),
-        )
-      : [];
-
-    await done;
-    return { sessions, assets, edits, folders };
-  } finally {
-    db.close();
-  }
-}
 
 export function migrationCorrelationKeyForAsset(assetId: string): string {
   return `idb-asset:${assetId}`;
@@ -142,7 +39,7 @@ function nowIso(): string {
  * Idempotent, resumable migration from a snapshot into SQLite + Drive.
  *
  * - Metadata (`sessions`, `folders`, `edits`, `asset_mappings`, `original_photos`)
- *   are upserted preserving source IDs.
+ *   are inserted preserving source IDs. A retry never overwrites newer edits.
  * - Asset Blobs are never written to SQLite; bytes go solely to `drive`.
  * - If uploading asset N fails, assets 1..N-1 remain `completed` and asset N is
  *   marked `failed` with its error code/message so the next run resumes cleanly
@@ -166,22 +63,15 @@ export async function migrateSnapshotToSqliteAndDrive(
 
   // Phase 1: import metadata inside one transaction (never reads/writes Blobs).
   withTransaction(db, () => {
-    const upsertSession = db.prepare(`
+    const insertSession = db.prepare(`
       INSERT INTO sessions (
         id, name, kind, created_at, updated_at, image_count,
         settings_json, excel_info_json, excel_asset_id
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(id) DO UPDATE SET
-        name = excluded.name,
-        kind = excluded.kind,
-        updated_at = excluded.updated_at,
-        image_count = excluded.image_count,
-        settings_json = excluded.settings_json,
-        excel_info_json = excluded.excel_info_json,
-        excel_asset_id = excluded.excel_asset_id
+      ON CONFLICT(id) DO NOTHING
     `);
     for (const s of snapshot.sessions) {
-      upsertSession.run(
+      const result = insertSession.run(
         s.id,
         s.name,
         s.kind,
@@ -192,41 +82,34 @@ export async function migrateSnapshotToSqliteAndDrive(
         s.excelInfo ? JSON.stringify(s.excelInfo) : null,
         s.excelAssetId ?? null,
       );
-      summary.sessionsImported++;
+      summary.sessionsImported += Number(result.changes);
     }
 
-    const upsertFolder = db.prepare(`
+    const insertFolder = db.prepare(`
       INSERT INTO folders (
         session_id, folder_number, label, address_lines_json, missing_address
       ) VALUES (?, ?, ?, ?, ?)
-      ON CONFLICT(session_id, folder_number) DO UPDATE SET
-        label = excluded.label,
-        address_lines_json = excluded.address_lines_json,
-        missing_address = excluded.missing_address
+      ON CONFLICT(session_id, folder_number) DO NOTHING
     `);
     for (const f of snapshot.folders) {
-      upsertFolder.run(
+      const result = insertFolder.run(
         f.sessionId,
         f.folderNumber,
         f.label,
         JSON.stringify(f.addressLines),
         f.missingAddress ? 1 : 0,
       );
-      summary.foldersImported++;
+      summary.foldersImported += Number(result.changes);
     }
 
-    const upsertEdit = db.prepare(`
+    const insertEdit = db.prepare(`
       INSERT INTO edits (
         session_id, asset_id, item_order, folder_number, timestamp_value, address_lines_json
       ) VALUES (?, ?, ?, ?, ?, ?)
-      ON CONFLICT(session_id, asset_id) DO UPDATE SET
-        item_order = excluded.item_order,
-        folder_number = excluded.folder_number,
-        timestamp_value = excluded.timestamp_value,
-        address_lines_json = excluded.address_lines_json
+      ON CONFLICT(session_id, asset_id) DO NOTHING
     `);
     for (const e of snapshot.edits) {
-      upsertEdit.run(
+      const result = insertEdit.run(
         e.sessionId,
         e.assetId,
         e.order,
@@ -234,7 +117,7 @@ export async function migrateSnapshotToSqliteAndDrive(
         e.timestampValue,
         JSON.stringify(e.addressLines),
       );
-      summary.editsImported++;
+      summary.editsImported += Number(result.changes);
     }
 
     const upsertAssetMap = db.prepare(`
@@ -336,7 +219,7 @@ export async function migrateSnapshotToSqliteAndDrive(
         else summary.assetsSkippedAlreadyUploaded++;
       } else {
         // Non-image (e.g. saved Excel workbook): upload directly via correlationKey.
-        let driveFileId = mapRow.drive_file_id;
+        let driveFileId = mapRow.upload_state === "missing_remote" ? null : mapRow.drive_file_id;
         let uploaded = false;
         if (!driveFileId && drive.findByCorrelationKey) {
           const existing = await drive.findByCorrelationKey(mapRow.correlation_key);
@@ -412,22 +295,20 @@ export async function verifyMigration(
   drive: DriveAdapter,
 ): Promise<MigrationVerifyResult> {
   const issues: MigrationVerifyIssue[] = [];
-
-  const sqliteSessions = Number(
-    (db.prepare("SELECT COUNT(*) as c FROM sessions").get() as { c: number }).c,
-  );
-  const sqliteAssetMaps = Number(
-    (db.prepare("SELECT COUNT(*) as c FROM asset_mappings").get() as { c: number }).c,
-  );
-  const sqliteEdits = Number(
-    (db.prepare("SELECT COUNT(*) as c FROM edits").get() as { c: number }).c,
-  );
-  const sqliteFolders = Number(
-    (db.prepare("SELECT COUNT(*) as c FROM folders").get() as { c: number }).c,
-  );
-  const sqlitePhotos = Number(
-    (db.prepare("SELECT COUNT(*) as c FROM original_photos").get() as { c: number }).c,
-  );
+  // Scope counts to this browser snapshot; other browsers may already use this SQLite DB.
+  const sessionById = db.prepare("SELECT * FROM sessions WHERE id = ?");
+  const folderById = db.prepare("SELECT * FROM folders WHERE session_id = ? AND folder_number = ?");
+  const assetById = db.prepare("SELECT * FROM asset_mappings WHERE asset_id = ?");
+  const photoById = db.prepare("SELECT * FROM original_photos WHERE id = ?");
+  const editCount = db.prepare("SELECT COUNT(*) as c FROM edits WHERE session_id = ?");
+  const folderCount = db.prepare("SELECT COUNT(*) as c FROM folders WHERE session_id = ?");
+  const sourceSessionIds = new Set(snapshot.sessions.map(({ id }) => id));
+  const sqliteSessions = snapshot.sessions.filter(({ id }) => sessionById.get(id)).length;
+  const assetRows = snapshot.assets.map(({ assetId }) => assetById.get(assetId)).filter((row) => row !== undefined);
+  const sqliteAssetMaps = assetRows.length;
+  const sqlitePhotos = assetRows.filter(({ photo_id }) => typeof photo_id === "string" && photoById.get(photo_id)).length;
+  const sqliteEdits = snapshot.sessions.reduce((count, { id }) => count + Number(editCount.get(id)?.c), 0);
+  const sqliteFolders = snapshot.sessions.reduce((count, { id }) => count + Number(folderCount.get(id)?.c), 0);
 
   const counts = {
     source: {
@@ -486,11 +367,11 @@ export async function verifyMigration(
        LEFT JOIN asset_mappings m ON m.asset_id = e.asset_id
        WHERE m.asset_id IS NULL`,
     )
-    .all() as Array<{ session_id: string; asset_id: string }>;
+    .all().filter((row) => sourceSessionIds.has(String(row.session_id)));
   for (const row of missingEditAssets) {
     issues.push({
       category: "orphan",
-      id: row.asset_id,
+      id: String(row.asset_id),
       message: `Edit (session=${row.session_id}) tham chiếu asset chưa có mapping.`,
     });
   }
@@ -500,11 +381,36 @@ export async function verifyMigration(
   let checkedDriveFiles = 0;
   let readableDriveFiles = 0;
 
+  function mismatch(id: string, message: string) {
+    metadataMismatches++;
+    issues.push({ category: "metadata", id, message });
+  }
+
+  const sourceAssets = new Map(snapshot.assets.map((asset) => [asset.assetId, asset.kind]));
+  for (const session of snapshot.sessions) {
+    const row = sessionById.get(session.id);
+    if (!row || row.name !== session.name || row.kind !== session.kind || row.image_count !== session.imageCount ||
+        row.created_at !== session.createdAt || row.updated_at !== session.updatedAt ||
+        row.settings_json !== (session.settings ? JSON.stringify(session.settings) : null) ||
+        row.excel_info_json !== (session.excelInfo ? JSON.stringify(session.excelInfo) : null) ||
+        row.excel_asset_id !== (session.excelAssetId ?? null)) mismatch(session.id, "Metadata phiên không khớp dữ liệu nguồn.");
+    if (session.excelAssetId && sourceAssets.get(session.excelAssetId) !== "excel") {
+      issues.push({ category: "orphan", id: session.excelAssetId, message: "Phiên tham chiếu Excel không có trong nguồn." });
+    }
+  }
+  for (const folder of snapshot.folders) {
+    const row = folderById.get(folder.sessionId, folder.folderNumber);
+    if (!row || row.label !== folder.label || row.missing_address !== Number(folder.missingAddress) ||
+        row.address_lines_json !== JSON.stringify(folder.addressLines)) {
+      mismatch(`${folder.sessionId}:${folder.folderNumber}`, "Metadata thư mục không khớp dữ liệu nguồn.");
+    }
+  }
+
   for (const asset of snapshot.assets) {
     const row = db
       .prepare(
         `SELECT asset_id, photo_id, drive_file_id, kind, file_name, mime_type,
-                size_bytes, width, height, upload_state
+                size_bytes, width, height, upload_state, correlation_key, created_at
          FROM asset_mappings WHERE asset_id = ?`,
       )
       .get(asset.assetId) as
@@ -519,6 +425,8 @@ export async function verifyMigration(
           width: number;
           height: number;
           upload_state: string;
+          correlation_key: string;
+          created_at: string;
         }
       | undefined;
 
@@ -538,7 +446,8 @@ export async function verifyMigration(
       Number(row.size_bytes) !== asset.size ||
       Number(row.width) !== asset.width ||
       Number(row.height) !== asset.height ||
-      row.kind !== asset.kind
+      row.kind !== asset.kind || row.created_at !== asset.createdAt ||
+      row.correlation_key !== migrationCorrelationKeyForAsset(asset.assetId)
     ) {
       metadataMismatches++;
       issues.push({
@@ -555,6 +464,13 @@ export async function verifyMigration(
         id: asset.assetId,
         message: `Asset ảnh '${asset.assetId}' thiếu ánh xạ photo_id trong original_photos.`,
       });
+    }
+    if (asset.kind === "image" && row.photo_id) {
+      const photo = photoById.get(row.photo_id);
+      if (!photo || photo.drive_file_id !== row.drive_file_id || photo.mime_type !== asset.mimeType ||
+          photo.size_bytes !== asset.size || photo.width !== asset.width || photo.height !== asset.height || photo.upload_state !== "completed") {
+        mismatch(asset.assetId, "Metadata ảnh gốc không khớp ánh xạ từ dữ liệu nguồn.");
+      }
     }
 
     if (row.upload_state !== "completed" || !row.drive_file_id) {
@@ -580,6 +496,14 @@ export async function verifyMigration(
         readableDriveFiles++;
       }
     } catch (error) {
+      if (isPersistenceError(error) && error.code === "remote_file_missing" &&
+          row.correlation_key === migrationCorrelationKeyForAsset(asset.assetId)) {
+        withTransaction(db, () => {
+          db.prepare("UPDATE asset_mappings SET upload_state = 'missing_remote', last_error_code = ?, updated_at = ? WHERE asset_id = ?")
+            .run(error.code, nowIso(), asset.assetId);
+          if (row.photo_id) new PersistenceRepository(db).updateOriginalPhoto(row.photo_id, { uploadState: "missing_remote", lastErrorCode: error.code });
+        });
+      }
       issues.push({
         category: "drive_readability",
         id: asset.assetId,
@@ -592,6 +516,9 @@ export async function verifyMigration(
 
   // Verify edit metadata parity (timestamp + addressLines).
   for (const e of snapshot.edits) {
+    if (sourceAssets.get(e.assetId) !== "image" || (e.folderNumber !== null && !folderById.get(e.sessionId, e.folderNumber))) {
+      issues.push({ category: "orphan", id: e.assetId, message: "Edit tham chiếu ảnh hoặc thư mục không có trong nguồn." });
+    }
     const row = db
       .prepare(
         `SELECT timestamp_value, address_lines_json, item_order, folder_number
@@ -622,22 +549,6 @@ export async function verifyMigration(
     }
   }
 
-  // Orphan asset_mappings whose assetId does not appear in source snapshot.
-  const sourceAssetIds = new Set(snapshot.assets.map((a) => a.assetId));
-  const allMappedIds = db
-    .prepare("SELECT asset_id FROM asset_mappings")
-    .all() as Array<{ asset_id: string }>;
-  const orphanMaps = allMappedIds.filter(
-    (r) => !sourceAssetIds.has(r.asset_id),
-  );
-  for (const o of orphanMaps) {
-    issues.push({
-      category: "orphan",
-      id: o.asset_id,
-      message: `asset_mappings chứa bản ghi thừa '${o.asset_id}' không có ở nguồn.`,
-    });
-  }
-
   const ok = issues.length === 0;
   return {
     ok,
@@ -645,7 +556,7 @@ export async function verifyMigration(
     foreignKeyViolations: fkViolations.length,
     checkedDriveFiles,
     readableDriveFiles,
-    orphanAssetMaps: orphanMaps.length + missingEditAssets.length,
+    orphanAssetMaps: issues.filter(({ category }) => category === "orphan").length,
     metadataMismatches,
     issues,
     cutoverReady: ok,

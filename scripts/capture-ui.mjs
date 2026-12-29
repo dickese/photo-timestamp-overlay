@@ -109,8 +109,7 @@ try {
     "hàng đợi nhiều ảnh",
     "xuất zip",
     "bốn dòng overlay",
-    "không có backend",
-    "cục bộ trong trình duyệt",
+    "sqlite và drive",
   ];
   footerAssertion = {
     passed: requiredFooterPhrases.every((phrase) => normalizedFooter.includes(phrase)),
