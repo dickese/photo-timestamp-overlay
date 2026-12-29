@@ -40,3 +40,31 @@ it("confirms the configured smoke target without initializing a zero-byte DB, in
     rmSync(directory, { recursive: true, force: true });
   }
 });
+
+it.each(["missing Bearer", "wrong database"] as const)("leaves empty SQLite files untouched on a probe with %s", async (scenario) => {
+  const directory = mkdtempSync(join(tmpdir(), "photo-config-negative-"));
+  const dbPath = join(directory, "server.sqlite");
+  const smokePath = scenario === "wrong database" ? join(directory, "smoke.sqlite") : dbPath;
+  writeFileSync(dbPath, "");
+  writeFileSync(smokePath, "");
+  try {
+    vi.stubEnv("PHOTO_OVERLAY_DB_PATH", dbPath);
+    vi.stubEnv("PHOTO_OVERLAY_SMOKE_DB_PATH", smokePath);
+    vi.stubEnv("PHOTO_OVERLAY_DRIVE_MODE", "fake");
+    vi.stubEnv("PHOTO_OVERLAY_ACCESS_TOKEN", "test-owner-token");
+    const headers = new Headers({ "X-Photo-Overlay-Smoke-Target": createHash("sha256").update(realpathSync(smokePath)).digest("hex") });
+    if (scenario === "wrong database") headers.set("Authorization", "Bearer test-owner-token");
+    const response = await GET(new Request("http://localhost/api/config", { headers }));
+    const payload = await response.json();
+    expect(response.status).toBe(scenario === "missing Bearer" ? 401 : 200);
+    if (scenario === "missing Bearer") expect(payload.error.code).toBe("auth_required");
+    expect(payload).not.toHaveProperty("smokeTargetConfirmed");
+    expect(statSync(dbPath).size).toBe(0);
+    expect(statSync(smokePath).size).toBe(0);
+    expect(readdirSync(directory).sort()).toEqual(scenario === "wrong database" ? ["server.sqlite", "smoke.sqlite"] : ["server.sqlite"]);
+  } finally {
+    closeDefaultDb();
+    vi.unstubAllEnvs();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
