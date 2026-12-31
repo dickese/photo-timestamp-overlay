@@ -42,7 +42,3 @@ next-env.d.ts
 
 # codegraph
 /.codegraph/
-
-# local sqlite persistence data
-/data/
-

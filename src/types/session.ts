@@ -11,21 +11,6 @@
  */
 
 export type SessionKind = "queue" | "batch";
-export const MAX_QUEUE_SIZE = 20;
-
-export interface CreateSessionInput {
-  kind: SessionKind;
-  name: string;
-  settings?: Record<string, unknown> | null;
-  excelInfo?: Record<string, unknown> | null;
-  excelAssetId?: string | null;
-}
-
-export type SessionPatch = Partial<Pick<SessionRecord,
-  "name" | "imageCount" | "settings" | "excelInfo" | "excelAssetId"
->>;
-
-export type AssetMetadata = Omit<AssetRecord, "blob">;
 
 export interface SessionRecord {
   id: string;

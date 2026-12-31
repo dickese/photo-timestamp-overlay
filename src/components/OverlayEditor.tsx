@@ -51,11 +51,8 @@ import {
   updateSession,
   upsertEdit,
   upsertFolder,
-} from "@/lib/apiSessionRepository";
-import CompositionPanel from "@/components/CompositionPanel";
-import AddressSearch from "@/components/AddressSearch";
-import LegacyMigrationGate from "@/components/LegacyMigrationGate";
-import { MAX_QUEUE_SIZE, type SessionRecord } from "@/types/session";
+} from "@/lib/sessionRepository";
+import type { SessionRecord } from "@/types/session";
 import { readXlsxSheets } from "@/lib/xlsxReader";
 
 type AddressLines = [string, string, string];
@@ -67,9 +64,8 @@ interface QueueItem {
   image: HTMLImageElement | null;
   /** Object URL for `image`; empty while not loaded. */
   url: string;
-  /** Linked asset id; keep the pending id and File in memory for retry. */
+  /** Stable repository asset id; null when persistence is unavailable/failed. */
   assetId: string | null;
-  upload?: { assetId: string; file: File };
   loaded: boolean;
   name: string;
   width: number;
@@ -84,6 +80,8 @@ interface PendingCandidate {
   timestampValue: string;
 }
 
+const MAX_QUEUE_SIZE = 20;
+
 const ADDRESS_PLACEHOLDERS = [
   "Số nhà, tên đường",
   "Xã/Phường",
@@ -91,6 +89,9 @@ const ADDRESS_PLACEHOLDERS = [
 ] as const;
 
 const INITIAL_ADDRESS_LINES: AddressLines = ["", "", ""];
+
+/** Number of recent queue sessions rendered initially and added per "Xem thêm" click. */
+const QUEUE_SESSIONS_PAGE_SIZE = 5;
 
 function pad(value: number, length = 2): string {
   return String(value).padStart(length, "0");
@@ -316,7 +317,6 @@ interface BatchImage {
   file: File;
   /** Stable repository asset id; null until the original Blob is persisted. */
   assetId: string | null;
-  pendingAssetId?: string;
   width: number | null;
   height: number | null;
   decodeError: string | null;
@@ -664,11 +664,7 @@ function describeBatchExportError(cause: unknown): string {
   return "Không thể vẽ hoặc mã hóa ảnh.";
 }
 
-export default function OverlayEditor() {
-  return <LegacyMigrationGate><BackendOverlayEditor /></LegacyMigrationGate>;
-}
-
-function BackendOverlayEditor() {
+function QueueOverlayEditor() {
   const [items, setItems] = useState<QueueItem[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   // Form values used only while the queue is empty; once an item is added,
@@ -695,9 +691,13 @@ function BackendOverlayEditor() {
   const [recentQueueSessions, setRecentQueueSessions] = useState<
     SessionRecord[]
   >([]);
+  const [visibleQueueSessionCount, setVisibleQueueSessionCount] = useState(
+    QUEUE_SESSIONS_PAGE_SIZE,
+  );
   const [queueSessionError, setQueueSessionError] = useState<string | null>(
     null,
   );
+  const [storageUnavailable, setStorageUnavailable] = useState(false);
 
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const itemsRef = useRef<QueueItem[]>([]);
@@ -708,6 +708,7 @@ function BackendOverlayEditor() {
   const pastedSequenceRef = useRef(0);
   const addChainRef = useRef<Promise<void>>(Promise.resolve());
   const activeSessionIdRef = useRef<string | null>(null);
+  const storageUnavailableRef = useRef(false);
   const autosaveTimerRef = useRef<number | null>(null);
   const pendingAutosaveItemIdRef = useRef<string | null>(null);
   const loadingQueueItemRef = useRef<Map<string, Promise<QueueItem | null>>>(
@@ -743,10 +744,24 @@ function BackendOverlayEditor() {
     cause: unknown,
     options: { sessionSection?: boolean } = {},
   ): void {
+    if (
+      cause instanceof SessionStorageError &&
+      cause.kind === "unavailable"
+    ) {
+      storageUnavailableRef.current = true;
+      if (isMountedRef.current) {
+        setStorageUnavailable(true);
+        if (options.sessionSection) {
+          setQueueSessionError(null);
+        }
+      }
+      return;
+    }
+
     const message =
       cause instanceof SessionStorageError
         ? cause.message
-        : "Không lưu được dữ liệu vào máy chủ. Vui lòng thử lại.";
+        : "Không lưu được dữ liệu. Vui lòng thử lại.";
     if (!isMountedRef.current) {
       return;
     }
@@ -788,7 +803,19 @@ function BackendOverlayEditor() {
         if (cancelled || !isMountedRef.current) {
           return;
         }
-        reportStorageError(cause, { sessionSection: true });
+        if (
+          cause instanceof SessionStorageError &&
+          cause.kind === "unavailable"
+        ) {
+          storageUnavailableRef.current = true;
+          setStorageUnavailable(true);
+        } else {
+          setQueueSessionError(
+            cause instanceof SessionStorageError
+              ? cause.message
+              : "Không đọc được danh sách phiên đã lưu.",
+          );
+        }
       });
     return () => {
       cancelled = true;
@@ -797,7 +824,7 @@ function BackendOverlayEditor() {
 
   async function saveEditForItem(itemId: string): Promise<void> {
     const sessionId = activeSessionIdRef.current;
-    if (!sessionId) {
+    if (!sessionId || storageUnavailableRef.current) {
       return;
     }
     const index = itemsRef.current.findIndex((item) => item.id === itemId);
@@ -825,7 +852,7 @@ function BackendOverlayEditor() {
   }
 
   function scheduleAutosave(itemId: string): void {
-    if (!activeSessionIdRef.current) {
+    if (!activeSessionIdRef.current || storageUnavailableRef.current) {
       return;
     }
     if (autosaveTimerRef.current !== null) {
@@ -945,9 +972,10 @@ function BackendOverlayEditor() {
     }
   }
 
-  async function persistAcceptedQueueItems(): Promise<void> {
-    const pending = itemsRef.current.filter((item) => item.upload);
-    if (pending.length === 0 || !isMountedRef.current) {
+  async function persistAcceptedQueueItems(
+    entries: readonly { itemId: string; file: File; name: string }[],
+  ): Promise<void> {
+    if (entries.length === 0 || storageUnavailableRef.current) {
       return;
     }
 
@@ -962,7 +990,7 @@ function BackendOverlayEditor() {
         setActiveSession(session.id);
       } catch (cause) {
         console.error("Creating queue session failed:", cause);
-        reportStorageError(cause, { sessionSection: true });
+        reportStorageError(cause);
         return;
       }
     }
@@ -973,25 +1001,25 @@ function BackendOverlayEditor() {
     }
 
     let persistedAny = false;
-    for (const entry of pending) {
-      if (!isMountedRef.current || activeSessionIdRef.current !== sessionId) {
+    for (const entry of entries) {
+      if (storageUnavailableRef.current || !isMountedRef.current) {
         break;
       }
       const existing = itemsRef.current.find(
-        (item) => item.id === entry.id,
+        (item) => item.id === entry.itemId,
       );
-      if (!existing?.upload) {
+      if (!existing || existing.assetId) {
         continue;
       }
 
-      const { assetId, file } = existing.upload;
+      const assetId = newSessionId();
       try {
         await saveAsset({
           assetId,
-          blob: file,
-          mimeType: file.type || "application/octet-stream",
-          fileName: existing.name,
-          size: file.size,
+          blob: entry.file,
+          mimeType: entry.file.type || "application/octet-stream",
+          fileName: entry.name,
+          size: entry.file.size,
           width: existing.width,
           height: existing.height,
           kind: "image",
@@ -999,15 +1027,25 @@ function BackendOverlayEditor() {
         });
       } catch (cause) {
         console.error("Persisting queue image failed:", cause);
-        reportStorageError(cause, { sessionSection: true });
+        reportStorageError(cause);
         break;
       }
 
+      // Link the in-memory item as soon as its asset exists so later edits
+      // can autosave and removal can delete its edit record.
+      const linkedItems = itemsRef.current.map((item) =>
+        item.id === entry.itemId ? { ...item, assetId } : item,
+      );
+      itemsRef.current = linkedItems;
+      if (isMountedRef.current) {
+        setItems(linkedItems);
+      }
+
       const latestIndex = itemsRef.current.findIndex(
-        (item) => item.id === entry.id,
+        (item) => item.id === entry.itemId,
       );
       const latest = itemsRef.current[latestIndex];
-      if (!latest || activeSessionIdRef.current !== sessionId) {
+      if (!latest) {
         continue;
       }
       try {
@@ -1023,15 +1061,10 @@ function BackendOverlayEditor() {
             latest.addressLines[2],
           ],
         });
-        const linkedItems = itemsRef.current.map((item) =>
-          item.id === entry.id ? { ...item, assetId, upload: undefined } : item,
-        );
-        itemsRef.current = linkedItems;
-        if (isMountedRef.current) setItems(linkedItems);
         persistedAny = true;
       } catch (cause) {
         console.error("Persisting queue edit failed:", cause);
-        reportStorageError(cause, { sessionSection: true });
+        reportStorageError(cause);
         break;
       }
     }
@@ -1055,12 +1088,12 @@ function BackendOverlayEditor() {
     if (persistedAny && activeSessionIdRef.current === sessionId) {
       try {
         await updateSession(sessionId, {
-          imageCount: itemsRef.current.filter((item) => item.assetId).length,
+          imageCount: itemsRef.current.length,
         });
       } catch (cause) {
         reportStorageError(cause);
       }
-      if (!itemsRef.current.some((item) => item.upload)) await refreshQueueSessions();
+      await refreshQueueSessions();
     }
   }
 
@@ -1138,6 +1171,11 @@ function BackendOverlayEditor() {
             MAX_QUEUE_SIZE - itemsRef.current.length,
           );
           const accepted: QueueItem[] = [];
+          const persistEntries: {
+            itemId: string;
+            file: File;
+            name: string;
+          }[] = [];
           const failedToDecode: string[] = [];
           const overLimit: string[] = [];
 
@@ -1160,13 +1198,17 @@ function BackendOverlayEditor() {
               image: entry.result.image,
               url: entry.result.url,
               assetId: null,
-              upload: { assetId: newSessionId(), file: entry.candidate.file },
               loaded: true,
               name: entry.candidate.name,
               width: entry.result.image.naturalWidth,
               height: entry.result.image.naturalHeight,
               timestampValue: entry.candidate.timestampValue,
               addressLines: [...resolvedAddressLines],
+            });
+            persistEntries.push({
+              itemId,
+              file: entry.candidate.file,
+              name: entry.candidate.name,
             });
           }
 
@@ -1186,7 +1228,7 @@ function BackendOverlayEditor() {
           );
           setError(null);
 
-          await persistAcceptedQueueItems();
+          await persistAcceptedQueueItems(persistEntries);
         })
         .catch((cause) => {
           console.error("Adding images failed:", cause);
@@ -1395,19 +1437,17 @@ function BackendOverlayEditor() {
     }
 
     const sessionId = activeSessionIdRef.current;
-    const removedAssetId = removed.assetId ?? removed.upload?.assetId;
-    if (sessionId && removedAssetId) {
+    if (sessionId && removed.assetId && !storageUnavailableRef.current) {
+      const removedAssetId = removed.assetId;
       const removedIndex = index;
-      // A pending item can already have a PUT /edits in flight. Delete its
-      // planned asset ID after the add/retry chain settles, not before the PUT.
-      addChainRef.current = addChainRef.current.then(async () => {
+      void (async () => {
         try {
           await deleteEdit(sessionId, removedAssetId);
           // Renumber the edits that followed the removed image so stored
           // order matches the visible queue order again.
           for (
             let order = removedIndex;
-            activeSessionIdRef.current === sessionId && order < itemsRef.current.length;
+            order < itemsRef.current.length;
             order += 1
           ) {
             const shifted = itemsRef.current[order];
@@ -1427,17 +1467,15 @@ function BackendOverlayEditor() {
               ],
             });
           }
-          if (activeSessionIdRef.current === sessionId) {
-            await updateSession(sessionId, {
-              imageCount: itemsRef.current.filter((item) => item.assetId).length,
-            });
-          }
+          await updateSession(sessionId, {
+            imageCount: itemsRef.current.length,
+          });
           await refreshQueueSessions();
         } catch (cause) {
           console.error("Removing queue edit failed:", cause);
           reportStorageError(cause);
         }
-      });
+      })();
     }
   }
 
@@ -2031,19 +2069,15 @@ function BackendOverlayEditor() {
     isExporting || isCopying || isBatchExporting || isBatchCopying;
   const queueBatchDisabled = items.length === 0 || isBusy;
   const queueBatchCopyDisabled = items.length !== 1 || isBusy;
+  const visibleQueueSessions = recentQueueSessions.slice(
+    0,
+    visibleQueueSessionCount,
+  );
+  const hiddenQueueSessionCount =
+    recentQueueSessions.length - visibleQueueSessions.length;
 
   return (
-    <>
-      <CompositionPanel
-        decodeImage={decodeImageFile}
-        formatInputDate={toDateTimeLocalValue}
-        parseInputDate={parseDateTimeLocalValue}
-        downloadName={buildDownloadFilename}
-      />
-      <AddressSearch disabled={isBusy} onSelect={({ streetLine, wardName, provinceName }) => {
-        [streetLine, wardName, provinceName].forEach((line, index) => handleAddressChange(index, line));
-      }} />
-      <section className="grid gap-6 lg:grid-cols-[minmax(0,1.2fr)_minmax(340px,0.8fr)] lg:items-start">
+    <section className="grid gap-6 lg:grid-cols-[minmax(0,1.2fr)_minmax(340px,0.8fr)] lg:items-start">
       <div
         onDragOver={handleDragOver}
         onDragLeave={handleDragLeave}
@@ -2327,17 +2361,19 @@ function BackendOverlayEditor() {
               </button>
             </div>
 
+            {storageUnavailable && (
+              <p className="mb-2 text-[11px] leading-5 text-stone-500">
+                Lưu trữ cục bộ (IndexedDB) không khả dụng — ảnh vẫn dùng được
+                trong phiên làm việc này nhưng sẽ không được lưu.
+              </p>
+            )}
+
             {queueSessionError && (
               <p
                 role="alert"
                 className="mb-2 rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-[11px] leading-5 text-red-700"
               >
                 {queueSessionError}
-                {items.some((item) => item.upload) && (
-                  <button type="button" className="ml-2 underline" onClick={() => {
-                    addChainRef.current = addChainRef.current.then(persistAcceptedQueueItems);
-                  }}>Thử lưu lại vào máy chủ</button>
-                )}
               </p>
             )}
 
@@ -2346,67 +2382,83 @@ function BackendOverlayEditor() {
                 Chưa có phiên hàng đợi nào được lưu.
               </p>
             ) : (
-              <ul className="space-y-2" aria-label="Phiên hàng đợi gần đây">
-                {recentQueueSessions.map((session) => {
-                  const isActiveSession = session.id === activeSessionId;
-                  return (
-                    <li
-                      key={session.id}
-                      className="flex flex-wrap items-center gap-2 rounded-xl border border-stone-200 bg-stone-50 px-2.5 py-2"
-                    >
-                      <input
-                        type="text"
-                        defaultValue={session.name}
-                        aria-label={`Tên phiên ${session.name}`}
-                        title="Đổi tên phiên rồi bấm Tab hoặc ra ngoài để lưu"
-                        onBlur={(event) =>
-                          void handleRenameQueueSession(
-                            session.id,
-                            event.currentTarget.value,
-                          )
-                        }
-                        onKeyDown={(event) => {
-                          if (event.key === "Enter") {
-                            event.currentTarget.blur();
+              <>
+                <ul className="space-y-2" aria-label="Phiên hàng đợi gần đây">
+                  {visibleQueueSessions.map((session) => {
+                    const isActiveSession = session.id === activeSessionId;
+                    return (
+                      <li
+                        key={session.id}
+                        className="flex flex-wrap items-center gap-2 rounded-xl border border-stone-200 bg-stone-50 px-2.5 py-2"
+                      >
+                        <input
+                          type="text"
+                          defaultValue={session.name}
+                          aria-label={`Tên phiên ${session.name}`}
+                          title="Đổi tên phiên rồi bấm Tab hoặc ra ngoài để lưu"
+                          onBlur={(event) =>
+                            void handleRenameQueueSession(
+                              session.id,
+                              event.currentTarget.value,
+                            )
                           }
-                        }}
-                        className="min-w-0 flex-1 rounded-lg border border-transparent bg-transparent px-1.5 py-1 text-xs font-medium text-stone-800 transition-colors focus:border-stone-300 focus:bg-white focus:outline-none"
-                      />
-                      <span className="text-[11px] text-stone-500">
-                        {formatSessionUpdatedAt(session.updatedAt)} ·{" "}
-                        {session.imageCount} ảnh
-                      </span>
-                      {isActiveSession && (
-                        <span className="rounded-full bg-stone-900 px-2 py-0.5 text-[10px] font-semibold text-white">
-                          Đang mở
+                          onKeyDown={(event) => {
+                            if (event.key === "Enter") {
+                              event.currentTarget.blur();
+                            }
+                          }}
+                          className="min-w-0 flex-1 rounded-lg border border-transparent bg-transparent px-1.5 py-1 text-xs font-medium text-stone-800 transition-colors focus:border-stone-300 focus:bg-white focus:outline-none"
+                        />
+                        <span className="text-[11px] text-stone-500">
+                          {formatSessionUpdatedAt(session.updatedAt)} ·{" "}
+                          {session.imageCount} ảnh
                         </span>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() =>
-                          void handleOpenQueueSession(session.id)
-                        }
-                        disabled={isBusy}
-                        aria-label={`Mở phiên ${session.name}`}
-                        className="rounded-lg border border-stone-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-stone-800 transition-colors hover:border-stone-400 hover:bg-stone-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-stone-900 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-40"
-                      >
-                        Mở
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          void handleDeleteQueueSession(session.id)
-                        }
-                        disabled={isBusy}
-                        aria-label={`Xóa phiên ${session.name}`}
-                        className="rounded-lg border border-red-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-red-700 transition-colors hover:bg-red-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-red-700 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-40"
-                      >
-                        Xóa
-                      </button>
-                    </li>
-                  );
-                })}
-              </ul>
+                        {isActiveSession && (
+                          <span className="rounded-full bg-stone-900 px-2 py-0.5 text-[10px] font-semibold text-white">
+                            Đang mở
+                          </span>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void handleOpenQueueSession(session.id)
+                          }
+                          disabled={isBusy}
+                          aria-label={`Mở phiên ${session.name}`}
+                          className="rounded-lg border border-stone-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-stone-800 transition-colors hover:border-stone-400 hover:bg-stone-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-stone-900 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-40"
+                        >
+                          Mở
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void handleDeleteQueueSession(session.id)
+                          }
+                          disabled={isBusy}
+                          aria-label={`Xóa phiên ${session.name}`}
+                          className="rounded-lg border border-red-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-red-700 transition-colors hover:bg-red-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-red-700 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-40"
+                        >
+                          Xóa
+                        </button>
+                      </li>
+                    );
+                  })}
+                </ul>
+                {hiddenQueueSessionCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setVisibleQueueSessionCount(
+                        (count) => count + QUEUE_SESSIONS_PAGE_SIZE,
+                      )
+                    }
+                    aria-label={`Xem thêm ${Math.min(QUEUE_SESSIONS_PAGE_SIZE, hiddenQueueSessionCount)} phiên hàng đợi, còn ${hiddenQueueSessionCount} phiên chưa hiển thị`}
+                    className="mt-2 w-full rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-stone-800 transition-colors hover:border-stone-400 hover:bg-stone-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-stone-900 focus-visible:ring-offset-2"
+                  >
+                    Xem thêm ({hiddenQueueSessionCount} phiên)
+                  </button>
+                )}
+              </>
             )}
           </div>
         </div>
@@ -2592,11 +2644,18 @@ function BackendOverlayEditor() {
           </div>
         </div>
       </div>
-      </section>
-
-      <BatchPanel />
-    </>
+    </section>
   );
+}
+
+export type OverlayEditorSection = "overlay" | "batch";
+
+export default function OverlayEditor({
+  section = "overlay",
+}: {
+  section?: OverlayEditorSection;
+}) {
+  return section === "batch" ? <BatchPanel /> : <QueueOverlayEditor />;
 }
 
 function BatchPanel() {
@@ -2629,13 +2688,14 @@ function BatchPanel() {
   const [batchSessionError, setBatchSessionError] = useState<string | null>(
     null,
   );
+  const [batchStorageUnavailable, setBatchStorageUnavailable] = useState(false);
 
   const foldersRef = useRef<BatchFolder[]>([]);
   const settingsRef = useRef<BatchSettings>(settings);
   const excelInfoRef = useRef<BatchExcelInfo | null>(null);
   const excelAssetIdRef = useRef<string | null>(null);
-  const pendingExcelRef = useRef<{ assetId: string; file: File } | null>(null);
   const activeBatchSessionIdRef = useRef<string | null>(null);
+  const batchStorageUnavailableRef = useRef(false);
   const batchAutosaveTimerRef = useRef<number | null>(null);
   const batchPersistPendingRef = useRef(false);
   const batchPersistChainRef = useRef<Promise<void>>(Promise.resolve());
@@ -2681,7 +2741,19 @@ function BatchPanel() {
         if (cancelled || !isMountedRef.current) {
           return;
         }
-        reportBatchStorageError(cause);
+        if (
+          cause instanceof SessionStorageError &&
+          cause.kind === "unavailable"
+        ) {
+          batchStorageUnavailableRef.current = true;
+          setBatchStorageUnavailable(true);
+        } else {
+          setBatchSessionError(
+            cause instanceof SessionStorageError
+              ? cause.message
+              : "Không đọc được danh sách phiên đã lưu.",
+          );
+        }
       });
     return () => {
       cancelled = true;
@@ -2709,13 +2781,24 @@ function BatchPanel() {
   }
 
   function reportBatchStorageError(cause: unknown): void {
+    if (
+      cause instanceof SessionStorageError &&
+      cause.kind === "unavailable"
+    ) {
+      batchStorageUnavailableRef.current = true;
+      if (isMountedRef.current) {
+        setBatchStorageUnavailable(true);
+        setBatchSessionError(null);
+      }
+      return;
+    }
     if (!isMountedRef.current) {
       return;
     }
     setBatchSessionError(
       cause instanceof SessionStorageError
         ? cause.message
-        : "Không lưu được dữ liệu vào máy chủ. Vui lòng thử lại.",
+        : "Không lưu được dữ liệu. Vui lòng thử lại.",
     );
   }
 
@@ -2757,13 +2840,12 @@ function BatchPanel() {
   function persistBatchSnapshot(): Promise<void> {
     batchPersistPendingRef.current = false;
     const run = async (): Promise<void> => {
-      if (!isMountedRef.current) {
+      if (!isMountedRef.current || batchStorageUnavailableRef.current) {
         return;
       }
       const snapshotFolders = foldersRef.current;
       const snapshotSettings = settingsRef.current;
       const snapshotExcelInfo = excelInfoRef.current;
-      const pendingExcel = pendingExcelRef.current;
       const totalImages = snapshotFolders.reduce(
         (sum, folder) => sum + folder.images.length,
         0,
@@ -2777,17 +2859,6 @@ function BatchPanel() {
       }
 
       try {
-        if (pendingExcel) {
-          const { assetId, file } = pendingExcel;
-          await saveAsset({
-            assetId, blob: file, fileName: file.name, size: file.size, width: 0, height: 0, kind: "excel",
-            mimeType: file.type || "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            createdAt: new Date().toISOString(),
-          });
-          if (pendingExcelRef.current !== pendingExcel) return;
-          excelAssetIdRef.current = assetId;
-          pendingExcelRef.current = null;
-        }
         if (!activeBatchSessionIdRef.current) {
           const session = await createSession({
             kind: "batch",
@@ -2808,10 +2879,10 @@ function BatchPanel() {
         let assignedAny = false;
         for (const folder of snapshotFolders) {
           for (const image of folder.images) {
-            if (image.assetId) {
+            if (image.assetId || batchStorageUnavailableRef.current) {
               continue;
             }
-            const assetId = (image.pendingAssetId ??= newSessionId());
+            const assetId = newSessionId();
             await saveAsset({
               assetId,
               blob: image.file,
@@ -2888,6 +2959,9 @@ function BatchPanel() {
   }
 
   function scheduleBatchPersist(): void {
+    if (batchStorageUnavailableRef.current) {
+      return;
+    }
     batchPersistPendingRef.current = true;
     if (batchAutosaveTimerRef.current !== null) {
       window.clearTimeout(batchAutosaveTimerRef.current);
@@ -2916,7 +2990,7 @@ function BatchPanel() {
    */
   async function recycleBatchSessionForNewFolders(): Promise<void> {
     const oldSessionId = activeBatchSessionIdRef.current;
-    if (!oldSessionId) {
+    if (!oldSessionId || batchStorageUnavailableRef.current) {
       return;
     }
     cancelScheduledBatchPersist();
@@ -3150,9 +3224,30 @@ function BatchPanel() {
         replaceBatchAddresses(foldersRef.current, selected.mapping.map),
       );
 
-      if (isMountedRef.current && generation === excelGenerationRef.current) {
-        pendingExcelRef.current = { assetId: newSessionId(), file };
-        await persistBatchSnapshot();
+      if (!batchStorageUnavailableRef.current) {
+        const excelAssetId = newSessionId();
+        try {
+          await saveAsset({
+            assetId: excelAssetId,
+            blob: file,
+            mimeType:
+              file.type ||
+              "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            fileName: file.name,
+            size: file.size,
+            width: 0,
+            height: 0,
+            kind: "excel",
+            createdAt: new Date().toISOString(),
+          });
+          excelAssetIdRef.current = excelAssetId;
+        } catch (cause) {
+          console.error("Persisting batch Excel file failed:", cause);
+          reportBatchStorageError(cause);
+        }
+        if (isMountedRef.current && generation === excelGenerationRef.current) {
+          await persistBatchSnapshot();
+        }
       }
     } catch (cause) {
       console.error("Excel read failed:", cause);
@@ -3234,7 +3329,6 @@ function BatchPanel() {
     excelGenerationRef.current += 1;
     addressMapRef.current = null;
     excelAssetIdRef.current = null;
-    pendingExcelRef.current = null;
 
     // Clearing the in-memory batch detaches it from the saved session; the
     // saved session itself stays in Recent Sessions until deleted there.
@@ -3345,7 +3439,6 @@ function BatchPanel() {
       const restoredExcelInfo = parseStoredBatchExcelInfo(session.excelInfo);
       commitExcelInfo(restoredExcelInfo);
       excelAssetIdRef.current = session.excelAssetId ?? null;
-      pendingExcelRef.current = null;
 
       // Rebuilding the address map needs the original Excel rows (a later
       // folder import or re-import relies on them); read back only the saved
@@ -3641,15 +3734,19 @@ function BatchPanel() {
           </button>
         </div>
 
+        {batchStorageUnavailable && (
+          <p className="mb-2 text-[11px] leading-5 text-stone-500">
+            Lưu trữ cục bộ (IndexedDB) không khả dụng — batch vẫn dùng được
+            trong phiên làm việc này nhưng sẽ không được lưu.
+          </p>
+        )}
+
         {batchSessionError && (
           <p
             role="alert"
             className="mb-2 rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-[11px] leading-5 text-red-700"
           >
             {batchSessionError}
-            <button type="button" className="ml-2 underline" onClick={() => void persistBatchSnapshot()}>
-              Thử lưu lại vào máy chủ
-            </button>
           </p>
         )}
 
