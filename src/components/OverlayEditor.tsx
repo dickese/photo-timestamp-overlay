@@ -90,6 +90,9 @@ const ADDRESS_PLACEHOLDERS = [
 
 const INITIAL_ADDRESS_LINES: AddressLines = ["", "", ""];
 
+/** Number of recent queue sessions rendered initially and added per "Xem thêm" click. */
+const QUEUE_SESSIONS_PAGE_SIZE = 5;
+
 function pad(value: number, length = 2): string {
   return String(value).padStart(length, "0");
 }
@@ -661,7 +664,7 @@ function describeBatchExportError(cause: unknown): string {
   return "Không thể vẽ hoặc mã hóa ảnh.";
 }
 
-export default function OverlayEditor() {
+function QueueOverlayEditor() {
   const [items, setItems] = useState<QueueItem[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   // Form values used only while the queue is empty; once an item is added,
@@ -688,6 +691,9 @@ export default function OverlayEditor() {
   const [recentQueueSessions, setRecentQueueSessions] = useState<
     SessionRecord[]
   >([]);
+  const [visibleQueueSessionCount, setVisibleQueueSessionCount] = useState(
+    QUEUE_SESSIONS_PAGE_SIZE,
+  );
   const [queueSessionError, setQueueSessionError] = useState<string | null>(
     null,
   );
@@ -2063,10 +2069,15 @@ export default function OverlayEditor() {
     isExporting || isCopying || isBatchExporting || isBatchCopying;
   const queueBatchDisabled = items.length === 0 || isBusy;
   const queueBatchCopyDisabled = items.length !== 1 || isBusy;
+  const visibleQueueSessions = recentQueueSessions.slice(
+    0,
+    visibleQueueSessionCount,
+  );
+  const hiddenQueueSessionCount =
+    recentQueueSessions.length - visibleQueueSessions.length;
 
   return (
-    <>
-      <section className="grid gap-6 lg:grid-cols-[minmax(0,1.2fr)_minmax(340px,0.8fr)] lg:items-start">
+    <section className="grid gap-6 lg:grid-cols-[minmax(0,1.2fr)_minmax(340px,0.8fr)] lg:items-start">
       <div
         onDragOver={handleDragOver}
         onDragLeave={handleDragLeave}
@@ -2371,67 +2382,83 @@ export default function OverlayEditor() {
                 Chưa có phiên hàng đợi nào được lưu.
               </p>
             ) : (
-              <ul className="space-y-2" aria-label="Phiên hàng đợi gần đây">
-                {recentQueueSessions.map((session) => {
-                  const isActiveSession = session.id === activeSessionId;
-                  return (
-                    <li
-                      key={session.id}
-                      className="flex flex-wrap items-center gap-2 rounded-xl border border-stone-200 bg-stone-50 px-2.5 py-2"
-                    >
-                      <input
-                        type="text"
-                        defaultValue={session.name}
-                        aria-label={`Tên phiên ${session.name}`}
-                        title="Đổi tên phiên rồi bấm Tab hoặc ra ngoài để lưu"
-                        onBlur={(event) =>
-                          void handleRenameQueueSession(
-                            session.id,
-                            event.currentTarget.value,
-                          )
-                        }
-                        onKeyDown={(event) => {
-                          if (event.key === "Enter") {
-                            event.currentTarget.blur();
+              <>
+                <ul className="space-y-2" aria-label="Phiên hàng đợi gần đây">
+                  {visibleQueueSessions.map((session) => {
+                    const isActiveSession = session.id === activeSessionId;
+                    return (
+                      <li
+                        key={session.id}
+                        className="flex flex-wrap items-center gap-2 rounded-xl border border-stone-200 bg-stone-50 px-2.5 py-2"
+                      >
+                        <input
+                          type="text"
+                          defaultValue={session.name}
+                          aria-label={`Tên phiên ${session.name}`}
+                          title="Đổi tên phiên rồi bấm Tab hoặc ra ngoài để lưu"
+                          onBlur={(event) =>
+                            void handleRenameQueueSession(
+                              session.id,
+                              event.currentTarget.value,
+                            )
                           }
-                        }}
-                        className="min-w-0 flex-1 rounded-lg border border-transparent bg-transparent px-1.5 py-1 text-xs font-medium text-stone-800 transition-colors focus:border-stone-300 focus:bg-white focus:outline-none"
-                      />
-                      <span className="text-[11px] text-stone-500">
-                        {formatSessionUpdatedAt(session.updatedAt)} ·{" "}
-                        {session.imageCount} ảnh
-                      </span>
-                      {isActiveSession && (
-                        <span className="rounded-full bg-stone-900 px-2 py-0.5 text-[10px] font-semibold text-white">
-                          Đang mở
+                          onKeyDown={(event) => {
+                            if (event.key === "Enter") {
+                              event.currentTarget.blur();
+                            }
+                          }}
+                          className="min-w-0 flex-1 rounded-lg border border-transparent bg-transparent px-1.5 py-1 text-xs font-medium text-stone-800 transition-colors focus:border-stone-300 focus:bg-white focus:outline-none"
+                        />
+                        <span className="text-[11px] text-stone-500">
+                          {formatSessionUpdatedAt(session.updatedAt)} ·{" "}
+                          {session.imageCount} ảnh
                         </span>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() =>
-                          void handleOpenQueueSession(session.id)
-                        }
-                        disabled={isBusy}
-                        aria-label={`Mở phiên ${session.name}`}
-                        className="rounded-lg border border-stone-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-stone-800 transition-colors hover:border-stone-400 hover:bg-stone-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-stone-900 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-40"
-                      >
-                        Mở
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          void handleDeleteQueueSession(session.id)
-                        }
-                        disabled={isBusy}
-                        aria-label={`Xóa phiên ${session.name}`}
-                        className="rounded-lg border border-red-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-red-700 transition-colors hover:bg-red-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-red-700 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-40"
-                      >
-                        Xóa
-                      </button>
-                    </li>
-                  );
-                })}
-              </ul>
+                        {isActiveSession && (
+                          <span className="rounded-full bg-stone-900 px-2 py-0.5 text-[10px] font-semibold text-white">
+                            Đang mở
+                          </span>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void handleOpenQueueSession(session.id)
+                          }
+                          disabled={isBusy}
+                          aria-label={`Mở phiên ${session.name}`}
+                          className="rounded-lg border border-stone-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-stone-800 transition-colors hover:border-stone-400 hover:bg-stone-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-stone-900 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-40"
+                        >
+                          Mở
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void handleDeleteQueueSession(session.id)
+                          }
+                          disabled={isBusy}
+                          aria-label={`Xóa phiên ${session.name}`}
+                          className="rounded-lg border border-red-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-red-700 transition-colors hover:bg-red-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-red-700 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-40"
+                        >
+                          Xóa
+                        </button>
+                      </li>
+                    );
+                  })}
+                </ul>
+                {hiddenQueueSessionCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setVisibleQueueSessionCount(
+                        (count) => count + QUEUE_SESSIONS_PAGE_SIZE,
+                      )
+                    }
+                    aria-label={`Xem thêm ${Math.min(QUEUE_SESSIONS_PAGE_SIZE, hiddenQueueSessionCount)} phiên hàng đợi, còn ${hiddenQueueSessionCount} phiên chưa hiển thị`}
+                    className="mt-2 w-full rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-stone-800 transition-colors hover:border-stone-400 hover:bg-stone-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-stone-900 focus-visible:ring-offset-2"
+                  >
+                    Xem thêm ({hiddenQueueSessionCount} phiên)
+                  </button>
+                )}
+              </>
             )}
           </div>
         </div>
@@ -2617,11 +2644,18 @@ export default function OverlayEditor() {
           </div>
         </div>
       </div>
-      </section>
-
-      <BatchPanel />
-    </>
+    </section>
   );
+}
+
+export type OverlayEditorSection = "overlay" | "batch";
+
+export default function OverlayEditor({
+  section = "overlay",
+}: {
+  section?: OverlayEditorSection;
+}) {
+  return section === "batch" ? <BatchPanel /> : <QueueOverlayEditor />;
 }
 
 function BatchPanel() {
